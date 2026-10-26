@@ -1,0 +1,645 @@
+# FishCode Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: 实施时使用 superpowers:executing-plans 按任务顺序推进；用户明确选择子代理执行时，再使用 superpowers:subagent-driven-development。步骤使用 - [ ] 跟踪。未经用户要求，不提交 Git。
+>
+> 文档日期：2026-10-27（Asia/Shanghai）。项目根目录：E:/Code/FishCode。
+> 当前交付仅为本计划，下面列出的代码文件、测试、功能和指标均为待实现，不代表已经存在或通过验收。
+
+**Goal:** 参考 Pi，自主实现一个可以在真实仓库中读取代码、执行 Bash、编辑与写入文件的单 Agent Coding Agent，深入掌握 Agent loop、工具调度与上下文管理。
+
+**Architecture:** 采用 TypeScript + Node.js 的单进程 CLI。模型接入仅使用 DeepSeek API，通过兼容 SDK 和自写客户端调用；工具由 Map 注册表、统一调用管线和带并发上限的执行器管理；AgentLoop 负责多轮推进，ContextManager 负责预算与压缩，SessionManager 负责历史持久化与恢复。
+
+**Tech Stack:** Node.js、TypeScript、npm、openai 兼容 SDK、TypeBox、Node.js 文件和进程 API、diff、Vitest、Biome、JSONL。首版无需 Web 服务、数据库或独立模型网关。
+
+**Spec:** 本文件第 1—5 节包含独立可读的设计规格，第 6—13 节是任务与验收计划；实施不应依赖未记录的聊天背景。
+
+## 1. 目标、已确认决策与范围
+
+### 1.1 已确认的模块
+
+| 模块 | 已确定的实现目标 |
+|---|---|
+| 一：模型客户端 | 单一 DeepSeek API + 兼容 SDK + 自写客户端，支持流式、取消、有限重试和思考模式 |
+| 二：工具运行时 | Map 注册表、统一调用管线、支持并发上限的批量执行器；TypeBox 校验参数 |
+| 三：内置工具 | 仅暴露 read、bash、edit、write；目录查看、文件查找、内容搜索通过 bash 完成 |
+| 四：AgentLoop | 单 Agent 多轮循环、消息完整性、检查点限制、主动取消、steer、统一事件与最终结果 |
+
+### 1.2 根据讨论纳入的设计
+
+- 模块五采用“完整历史 + 结构化滚动摘要 + 近期完整消息”的上下文管理方案。
+- 模块六尚未单独展开设计，本计划采用建议默认值：本地 JSONL 会话存储 + 行式 CLI，可在实施前调整。
+- 不依赖 pi-ai、pi-agent-core、pi-coding-agent 作为运行时；Pi 作为源码和行为参考。
+- 优先复用 SDK、TypeBox、Node.js API 和差异生成库；循环、工具行为、预算和压缩策略自己实现。
+- 首版提供 CLI 编码闭环。后续 React + Fastify/SSE 工作台复用同一运行时，不纳入首版文件和验收。
+- 未来让 FishCode 开发完整前后端项目；本次先验证它能可靠完成真实仓库中的单项修改。
+
+### 1.3 首版不纳入的能力
+
+- 多 Agent、follow_up 队列、多厂商路由、向量数据库、MCP、会话树与分支摘要。
+- 按 Run 截止时间设置定时器并主动终止；Run 总时长仅在检查点判断。
+- 自动重放恢复前结果不明的修改操作、自动提交或推送 Git。
+- 长驻开发服务的后台进程管理和浏览器交互工具；以后作为明确扩展实施。
+
+## 2. Global Constraints
+
+- 项目代码只写入 FishCode；不修改 Pi 等参考仓库。
+- Node.js 最低版本为 22.19.0，ESM，顶层 import，TypeScript strict。
+- 使用可擦除 TypeScript 语法；不使用 enum、参数属性、namespace 或动态 import。
+- 不使用 any；外部响应先作为 unknown 解析，经过校验后再使用。
+- 运行时只注册 read、bash、edit、write 四个模型可见工具。
+- 同一会话只允许一个活动 Run。空闲输入启动 Run，运行中的普通输入加入 steer。
+- 不实现 follow_up。steer 在安全检查点应用，不启动第二个并行 Run。
+- 不创建 Run 到期中止计时器。客户端请求超时、Bash 工具超时和用户主动取消仍有效。
+- 模型重试只重试当前请求，绝不自动重放整个循环或已执行的工具。
+- 原始历史与实际发送给模型的上下文分开；压缩不删除原始记录。
+- 模型正常停止、命令退出成功和业务任务完成分别记录。
+- 依赖使用精确版本和 package-lock.json；安装使用 npm install --ignore-scripts，干净安装使用 npm ci --ignore-scripts。
+- 不添加依赖生命周期脚本，不自动安装系统 Bash 或执行包安装脚本。
+- 不运行 npm run build 或 npm test；本计划使用明确范围的检查和测试命令。
+- 默认测试无真实 API 调用；真实 DeepSeek 验收必须显式启用并记录消耗。
+- 涉及复制 Pi 源码时保留对应许可和归属；自主实现与直接复用分别说明。
+
+## 3. 技术栈与复用边界
+
+| 用途 | 技术选择 | 复用与自主实现边界 |
+|---|---|---|
+| 运行时 | Node.js >=22.19.0，原生运行 .ts | 复用文件、进程、流、readline、AbortController、crypto |
+| 语言 | TypeScript strict，NodeNext，noEmit | 类型、领域协议与实现自己维护 |
+| 包管理 | npm + 精确版本 + lockfile | 首版单 package，避免过早拆 monorepo |
+| 模型通信 | openai npm 包，baseURL 指向 DeepSeek | 复用 HTTP/SSE；自己实现 DeepSeek 字段适配、聚合与策略 |
+| 工具 Schema | typebox | 复用 schema 与 Compile；注册和执行管线自己实现 |
+| 差异输出 | diff | 复用差异格式生成；匹配规则和文件提交自己实现 |
+| 会话 | UTF-8 JSONL | 自己实现追加、恢复、检查点和版本校验 |
+| 测试 | Vitest | 模拟客户端、传输、时钟与工具；集成测试用临时目录 |
+| 检查 | Biome + tsc --noEmit | 格式、静态检查、类型检查 |
+| 命令环境 | Bash | Linux/WSL，或 Windows 上显式配置的 Git Bash |
+
+候选精确版本来源于已读取的 Pi package.json：openai 7.19.0、typebox 1.3.27、diff 8.0.4、vitest 4.1.12、typescript 7.0.2、@types/node 22.19.19、@biomejs/biome 2.3.5。这些是选型起点，不是已完成安装或联网可用性验证。任务 F0 要核对可安装性、Node 兼容性和实际类型后固定版本；任何替换必须更新本表和锁文件。
+
+SDK 的 DeepSeek 扩展字段不能靠猜测：安装后检查实际声明，适配器显式保留 reasoning_content。不要为迁就类型而删除思考模式或工具功能。
+
+### 3.1 建议默认配置
+
+以下数值是本计划的建议默认值，不是用户确认的性能指标，也不是 Pi 或 DeepSeek 的固定限制。
+
+| 配置 | 默认值或要求 |
+|---|---|
+| DeepSeek baseURL | https://api.deepseek.com |
+| model、contextWindow | 必填配置，核对所选模型的实际能力；不硬编码旧模型别名或窗口大小 |
+| maxOutputTokens | 8192；须满足当前模型限制 |
+| requestTimeoutMs | 120000；客户端单次尝试超时，可配置 |
+| maxRetries | 2，即初次请求后最多再尝试两次 |
+| retryBaseDelayMs / retryMaxDelayMs | 1000 / 10000；加入 0—250 ms 随机抖动 |
+| thinking | enabled；同时支持显式 disabled；强度默认 high |
+| maxConcurrency | 4 |
+| read 默认行数 / 输出字节上限 | 200 / 32768；实际值可配置 |
+| bash 默认超时 / 最大允许超时 | 120000 / 600000 ms |
+| maxTurns / maxToolCalls | 30 / 100 |
+| maxDurationMs | 600000，只在检查点判断 |
+| contextSafetyMarginTokens | 2048 |
+| keepRecentTokens / summaryMaxOutputTokens | 20000 / 2048；按可用预算校验 |
+| maxSummaryCallsPerPrepare | 4；一次上下文准备最多发起四次逻辑摘要调用 |
+| 状态目录 | 用户目录下 .fishcode，可由 FISHCODE_HOME 覆盖 |
+
+环境变量优先于用户配置。API Key 仅通过环境变量或启动时显式加载的 .env 提供；禁止写入会话、日志和示例文件。摘要调用使用同一 DeepSeek 模型、无工具声明、显式关闭思考；属于独立请求用途，不是模型路由。
+
+用户配置文件为 <FISHCODE_HOME>/settings.json。配置分为 model、tools、run、context 四组；环境变量至少映射 DEEPSEEK_API_KEY、DEEPSEEK_BASE_URL、DEEPSEEK_MODEL、DEEPSEEK_CONTEXT_WINDOW、DEEPSEEK_MAX_OUTPUT_TOKENS、FISHCODE_HOME、FISHCODE_BASH_PATH。配置示例必须与 load-config.ts 的实际字段一致。
+
+## 4. 整体代码框架
+
+下列均是计划创建的文件。测试夹具优先在测试中写入临时目录；稳定文本夹具可保留在 test/fixtures。
+
+~~~text
+FishCode/
+├─ Plan.md
+├─ README.md
+├─ package.json
+├─ package-lock.json
+├─ tsconfig.json
+├─ biome.json
+├─ vitest.config.ts
+├─ .gitignore
+├─ .env.example
+├─ src/
+│  ├─ shared/
+│  │  ├─ messages.ts          # 自有消息、工具调用、用量
+│  │  ├─ tools.ts             # 工具定义、准备完成的调用、执行结果
+│  │  ├─ runs.ts              # Run 状态、限制和最终结果
+│  │  ├─ events.ts            # 判别联合事件、EventSink
+│  │  ├─ context.ts           # 历史快照、上下文结果、检查点
+│  │  ├─ sessions.ts          # HistoryStore / SessionStore 接口
+│  │  └─ errors.ts            # 分类错误与停止原因映射
+│  ├─ config/
+│  │  ├─ defaults.ts
+│  │  └─ load-config.ts
+│  ├─ model/
+│  │  ├─ types.ts             # ModelClient / ModelRequest / ModelResponse
+│  │  ├─ deepseek-client.ts
+│  │  ├─ deepseek-adapter.ts   # SDK 数据与自有消息互转
+│  │  ├─ stream-accumulator.ts
+│  │  └─ retry-policy.ts
+│  ├─ tool-runtime/
+│  │  ├─ registry.ts
+│  │  ├─ prepare-call.ts
+│  │  └─ execute-batch.ts
+│  ├─ platform/
+│  │  ├─ workspace.ts
+│  │  ├─ file-access.ts
+│  │  ├─ file-queue.ts
+│  │  ├─ process-runner.ts
+│  │  ├─ process-tree.ts
+│  │  └─ output-limit.ts
+│  ├─ tools/
+│  │  ├─ read.ts
+│  │  ├─ bash.ts
+│  │  ├─ edit.ts
+│  │  ├─ write.ts
+│  │  └─ index.ts
+│  ├─ agent/
+│  │  ├─ agent-loop.ts
+│  │  ├─ run-control.ts
+│  │  ├─ steer-inbox.ts
+│  │  └─ event-publisher.ts
+│  ├─ context/
+│  │  ├─ manager.ts
+│  │  ├─ token-estimator.ts
+│  │  ├─ message-blocks.ts
+│  │  ├─ compactor.ts
+│  │  └─ summary-prompt.ts
+│  ├─ session/
+│  │  ├─ jsonl-store.ts
+│  │  ├─ session-manager.ts
+│  │  └─ recovery.ts
+│  └─ cli/
+│     ├─ main.ts
+│     ├─ commands.ts
+│     └─ render.ts
+└─ test/
+   ├─ fixtures/
+   ├─ helpers/
+   │  ├─ scripted-model.ts
+   │  ├─ fake-transport.ts
+   │  ├─ fake-clock.ts
+   │  └─ in-memory-history.ts
+   ├─ config/
+   │  └─ load-config.test.ts
+   ├─ model/
+   │  ├─ adapter.test.ts
+   │  ├─ stream-accumulator.test.ts
+   │  ├─ retry-policy.test.ts
+   │  └─ deepseek-client.test.ts
+   ├─ tool-runtime/
+   │  ├─ registry.test.ts
+   │  ├─ prepare-call.test.ts
+   │  └─ execute-batch.test.ts
+   ├─ tools/
+   │  ├─ workspace.test.ts
+   │  ├─ read.test.ts
+   │  ├─ bash.test.ts
+   │  ├─ edit.test.ts
+   │  └─ write.test.ts
+   ├─ agent/
+   │  ├─ agent-loop.test.ts
+   │  ├─ run-control.test.ts
+   │  ├─ steer-inbox.test.ts
+   │  └─ events.test.ts
+   ├─ context/
+   │  ├─ token-estimator.test.ts
+   │  ├─ message-blocks.test.ts
+   │  ├─ compactor.test.ts
+   │  └─ manager.test.ts
+   ├─ session/
+   │  ├─ jsonl-store.test.ts
+   │  ├─ recovery.test.ts
+   │  └─ session-manager.test.ts
+   ├─ cli/
+   │  └─ cli.test.ts
+   └─ integration/
+      ├─ coding-loop.test.ts
+      └─ resume-session.test.ts
+~~~
+
+### 4.1 依赖方向与实施顺序
+
+~~~text
+共享协议与配置
+  → 模块一模型客户端、模块二工具运行时
+  → 模块三四个工具
+  → 模块四 AgentLoop（先使用原样返回上下文的适配器）
+  → 模块五上下文管理
+  → 模块六会话与 CLI
+  → 确定性端到端验收
+~~~
+
+模块只依赖自有接口，不通过动态 import 绕过循环依赖。模块四可用内存 HistoryStore 测试，模块六之后替换为 JSONL 实现。
+
+## Review Focus
+
+1. 流式参数跨片段、中文字符、混合文本/思考、多工具交错和重复调用 ID：M1-S、M1-P 验证完整聚合或拒绝执行。
+2. 取消发生在退避、并发队列或实际写入中：M1-R、M2-B、M3-E/W、M4-C 验证停止派发、等待清理并记录真实副作用。
+3. Windows 路径、符号链接、CRLF/BOM 和不唯一原文：M3-F、M3-E 验证范围检查及无误替换。
+4. steer 恰好在最终响应、收尾持久化或摘要生成期间到达，且摘要材料自身超过窗口：M4-S、M5-C/I 验证输入接收边界、分段预算与消息完整性。
+5. JSONL 尾部半行、版本不兼容和未完成修改的恢复：M6-J、M6-R 验证可诊断恢复与禁止自动重放。
+
+## 5. F0：项目基础、配置与共享协议
+
+**创建文件：** 根配置文件、README.md、.env.example；src/shared 全部文件；src/config 两个文件；test/config/load-config.test.ts 和 test/helpers 全部文件。
+
+**输入/输出：** 产出第 5 节的全部自有协议、loadConfig(env, configPath)、可注入时钟与模拟接口；后续模块从这些文件导入，禁止各自重复定义同名类型。
+
+- [ ] F0-1：建立 package.json，type=module、engines.node>=22.19.0、启动入口 node src/cli/main.ts；首版不要求构建产物。
+- [ ] F0-2：核对候选依赖可用性、Node 兼容性及 SDK 实际类型，以精确版本安装并生成锁文件。安装不执行生命周期脚本。
+- [ ] F0-3：配置 strict、NodeNext、noEmit、allowImportingTsExtensions、erasableSyntaxOnly；将源码、测试与 Vitest 配置纳入检查。
+- [ ] F0-4：定义消息、调用、事件、会话和上下文协议；未知外部数据通过边界校验，不使用 any。
+- [ ] F0-5：先写配置测试，再实现环境变量覆盖、数值范围、缺少凭证/模型/窗口时报错；避免把完整配置或凭证打印出来。
+- [ ] F0-5a：按第 3.1 节实现 settings.json 与环境变量映射；解析错误和非法版本不得静默忽略。
+- [ ] F0-6：提供 npm run check（Biome + tsc --noEmit），配置 Vitest 的模块测试范围；没有自动真实模型测试。
+- [ ] F0-7：创建 ScriptedModel、FakeTransport、FakeClock、InMemoryHistory 测试辅助实现。
+- [ ] F0-8：README 写明 Git Bash/WSL 条件、配置说明、运行方式、当前完成范围和复用来源。
+
+**验收：**
+
+- 配置优先级与所有默认值可被测试验证；窗口小于输出预算与安全余量时拒绝启动。
+- .env、会话、日志、node_modules 不进入版本控制；.env.example 没有有效凭证。
+- TypeScript/检查命令无错误、警告；测试辅助实现不导入 Pi 运行时。
+- 候选依赖是否实际安装有明确记录，未安装不能标记通过。
+
+**验证命令：** npm run check；node node_modules/vitest/dist/cli.js --run test/config/load-config.test.ts。
+
+## 6. 模块一：DeepSeek 客户端
+
+### M1-P：请求与协议适配
+
+**创建文件：** src/model/types.ts、deepseek-client.ts、deepseek-adapter.ts；test/model/adapter.test.ts、deepseek-client.test.ts。
+
+**接口：** 实现 ModelClient.generate；SDK 传输通过可替换工厂注入。外部调用只看自有 ModelRequest/Response。
+
+- [ ] 先写 adapter 测试：文本、content=null 的工具调用、思考字段和多轮工具结果均能正确转换。
+- [ ] 实现凭证、baseURL、模型、输出限制、purpose 和 thinking 参数传递。
+- [ ] 无思考时显式关闭；保留历史助手消息的 reasoningContent，不使用浅拷贝遗漏扩展字段。
+- [ ] 解析所有已知 finishReason；未知结构、重复工具 ID 或不支持的调用类型报告协议错误。
+- [ ] 规范化实际用量，缓存字段不重复相加；缺失用量标记未知。
+- [ ] 验证 SDK 类型后明确关闭 SDK 自带重试，由 retry-policy.ts 唯一负责重试。
+- [ ] 用假的 SDK 传输测试请求，不访问真实 DeepSeek。
+
+**验收 M1-P：** 三轮“助手工具调用→工具结果→下一次请求”往返不丢调用 ID 或 reasoning_content；重复 ID 在任何工具执行前被拒绝；不发生 SDK 与外层重试次数相乘。
+
+### M1-S：流式聚合
+
+**创建文件：** src/model/stream-accumulator.ts；test/model/stream-accumulator.test.ts。
+
+- [ ] 先测试交错文本、思考、两组工具参数和结束片段。
+- [ ] 按 choice/tool index 聚合；首片段字段和后续仅参数片段分别处理。
+- [ ] 只在正常终止且协议完整时构造可执行 ToolCall。
+- [ ] 中断、截断、空选择和缺失字段均有明确结果；缺失用量不能覆盖为零。
+- [ ] 重试产生新的 attempt 标识与缓冲区，界面旧增量不会与新尝试错误拼接。
+- [ ] 原始字节/SSE 分帧交给 SDK；使用本地分片响应测试中文 UTF-8 边界的最终文本。
+
+**验收 M1-S：** 分片参数被完整复原；任何残缺、length 或中断响应均不会变成可执行工具；不同尝试的输出分开标记。
+
+### M1-R：取消、请求超时与有限重试
+
+**创建文件：** src/model/retry-policy.ts；test/model/retry-policy.test.ts；补充 deepseek-client.test.ts。
+
+- [ ] 测试并实现网络临时故障、429、500/502/503/504 的有限重试。
+- [ ] 400（包括上下文超限）、401、402、422 等确定性错误不原样重试。
+- [ ] 退避逐次增长，优先参考有效 Retry-After，并受等待上限约束；用可注入随机源测试抖动。
+- [ ] 每次尝试支持请求超时；用户取消同时终止请求和退避等待，取消不再重试。
+- [ ] 默认最多 3 次尝试，记录尝试数及已知/未知用量；不承诺失败请求无费用。
+- [ ] 先固定非流式基本调用，再完成流式路径；对外返回一致的 ModelResponse 结构。
+
+**验收 M1-R：** “429→成功”恰好调用两次；401 只调用一次；取消退避后调用次数不再增长；截止的单次请求真正中止传输，而不是只停止等待。
+
+**验证命令：** node node_modules/vitest/dist/cli.js --run test/model。
+
+## 7. 模块二：工具注册与调度
+
+### M2-A：Map 注册表与统一调用管线
+
+**创建文件：** src/tool-runtime/registry.ts、prepare-call.ts；test/tool-runtime/registry.test.ts、prepare-call.test.ts。
+
+- [ ] 测试注册、重复名称拒绝、未知工具以及模型声明导出。
+- [ ] 注册时编译 TypeBox schema；声明只导出模型需要的信息，不包含执行函数。
+- [ ] JSON.parse 后严格校验，不默认将字符串数字等偷偷转换为合法参数。
+- [ ] 执行前调用 beforeToolCall，允许拒绝；实际执行后调用 afterToolCall。
+- [ ] 校验失败、工具异常和钩子异常使用统一分类；后置钩子错误保留真实执行事实。
+- [ ] ToolResult 区分模型可读内容和日志详情；错误不能仅写一句文本却仍标记成功。
+
+**验收 M2-A：** 未注册工具、非法 JSON、缺少字段和被拒绝调用的执行次数为 0；三个合法工具定义可在不使用 any 的情况下注册并调用；模型声明可序列化。
+
+### M2-B：有上限的批量执行器
+
+**创建文件：** src/tool-runtime/execute-batch.ts；test/tool-runtime/execute-batch.test.ts。
+
+- [ ] 提供 sequential / parallel 全局模式；任一工具要求 sequential 时整批串行，沿用讨论中的 Pi 规则。
+- [ ] 并行模式先按调用顺序完成准备，再以工作池执行；活动调用数量不超过 maxConcurrency。
+- [ ] tool_end 按完成顺序发出，outcomes 和历史结果按原始调用顺序返回。
+- [ ] 取消后停止派发新调用，等待已启动调用清理；未启动、已取消、结果未知分别记录。
+- [ ] 每个调用都有结束状态，工具超时不通过“只返回超时但后台继续”实现。
+- [ ] 同一批重复调用 ID 在派发前整体拒绝；不为普通写入自动加重试。
+
+**验收 M2-B：** 并发上限为 2 时峰值恰为不超过 2；B 先于 A 完成时事件为 B/A，返回结果仍为 A/B；取消后剩余排队调用启动次数为 0。
+
+**验证命令：** node node_modules/vitest/dist/cli.js --run test/tool-runtime。
+
+## 8. 模块三：read / bash / edit / write
+
+### M3-F：工具共用的底层能力
+
+**创建文件：** src/platform 全部六个文件；test/tools/workspace.test.ts。
+
+- [ ] 工作区路径解析同时检查规范化路径和真实路径；新文件检查最近存在的父目录，处理 ../、不同盘符、符号链接和目录目标。
+- [ ] 文件工具允许范围默认是当前 workspace；需要其他根目录时由宿主配置，模型参数不能改变授权根。
+- [ ] file-queue.ts 以真实路径为键，为同文件完整读改写过程排队；未存在文件使用规范化绝对路径。
+- [ ] process-runner.ts 使用明确 executable 与 argv，工作目录固定在配置工作区或合法子目录。
+- [ ] process-tree.ts 处理 Windows 与 POSIX 子进程树终止；命令输出关闭后才完成清理。
+- [ ] output-limit.ts 按字节和行数截断，保持 UTF-8 边界，生成继续读取或完整日志位置。
+- [ ] Windows 显式发现或配置 Git Bash；找不到时报告依赖缺失，不静默切换成另一种 shell。
+- [ ] 文件操作和进程操作通过可注入接口测试；首版只实现本地 backend。
+
+**验收 M3-F：** 临时工作区内操作成功；路径逃逸、跨根符号链接和向目录写文件被拒绝；中文输出不乱码；Bash 缺失有明确诊断。工作目录检查是应用约束，不宣称 Bash 获得 OS 沙箱。
+
+### M3-R：read
+
+**创建文件：** src/tools/read.ts；test/tools/read.test.ts。
+
+- [ ] TypeBox 参数为 path、可选 offset（1 起始正整数）、limit（正整数）。
+- [ ] 读取 UTF-8 文本，返回文件路径、行号范围、文本和继续读取提示；首版不处理图像。
+- [ ] 默认读取 200 行，输出最多 32768 字节；超长单行明确标记截断，不伪造完整内容。
+- [ ] 大文件采用有读取/内存边界的处理，不能把输出截断误当作读取内存已受限。
+- [ ] 空文件、越界、不可读、二进制文件和取消分别有明确结果。
+
+**验收 M3-R：** offset=3、limit=2 返回第 3、4 行；CRLF 行号正确；截断后 nextOffset 正确；空文件正常返回；越界不会误读其他范围。
+
+### M3-B：bash
+
+**创建文件：** src/tools/bash.ts；test/tools/bash.test.ts。
+
+- [ ] 参数为 command 和可选 timeout（秒）；执行上下文明确 shell 类型和工作区。
+- [ ] 创建 Bash 子进程，流式收集 stdout/stderr，节流发布进度。
+- [ ] 返回退出码、耗时、输出和截断信息；非零退出码返回错误结果并保留日志。
+- [ ] 超时或取消终止进程树，结束前清理计时器、监听器和文件句柄。
+- [ ] 为运行进程构造明确环境，不自动传入 DeepSeek API Key；项目确有凭证需求时由宿主显式配置。
+- [ ] 提示模型使用 bash 完成 rg 搜索、目录查询、Git diff 和项目规定的检查；读取并遵守目标项目规则。
+- [ ] 输出过长保留末尾及日志引用；完整日志的读取路径由明确配置允许，不破坏工作区限制。
+- [ ] 不把命令参数校验或 cwd 限制宣称为任意命令的沙箱。
+
+**验收 M3-B：** 输出、退出码和进度一致；退出码 1 被保留为失败证据；取消父进程后测试子进程不残留；日志截断不丢完整日志引用；默认环境中不存在 DeepSeek Key。
+
+### M3-E：edit
+
+**创建文件：** src/tools/edit.ts；test/tools/edit.test.ts。
+
+- [ ] 参数采用 path + edits[]，每个 edit 含 oldText/newText；拒绝空 oldText 和空 edits。
+- [ ] 在原始文件快照中定位所有匹配，要求每项唯一且互不重叠。
+- [ ] 无匹配、多匹配或重叠时整次修改失败，原文件不变。
+- [ ] 按原始位置从后向前应用替换，只写入一次；同文件完整操作进入文件队列。
+- [ ] 保留 BOM 和原换行风格；差异生成复用 diff。
+- [ ] 使用同目录临时文件和受控替换减少中途损坏；替换失败明确报错，不能宣称跨文件事务。
+- [ ] 取消发生在提交后时记录真实已发生的修改或未知状态，不报告为从未执行。
+
+**验收 M3-E：** 两处不重叠修改同时正确；零/多匹配不写入；Windows CRLF 与 BOM 不丢失；并发同文件修改不发生基于过期快照的覆盖；返回差异可对应实际文件。
+
+### M3-W：write 与工具集装配
+
+**创建文件：** src/tools/write.ts、index.ts；test/tools/write.test.ts。
+
+- [ ] 参数为 path、content、可选 overwrite（建议默认 false）；支持显式整文件重写。
+- [ ] 新文件采用排他创建避免意外覆盖；父目录创建也受路径范围检查。
+- [ ] 已存在文件 overwrite=false 时不改变内容；overwrite=true 时使用受控替换。
+- [ ] 文件创建后写入失败可能已产生副作用，保留真实/未知状态，禁止误标为未执行。
+- [ ] index.ts 只装配 read、bash、edit、write；read 可并行，bash/edit/write 默认要求串行。
+- [ ] 不新增独立 grep、find、ls 工具；这些需求通过 bash 完成。
+
+**验收 M3-W：** 新文件成功创建；默认不覆盖已有文件；显式覆盖行为正确；只注册四个工具；所有失败路径都有可追查状态。
+
+**验证命令：** node node_modules/vitest/dist/cli.js --run test/tools。Bash/平台测试缺少必要环境时必须列出未验收项，不得把跳过等同于通过。
+
+## 9. 模块四：AgentLoop
+
+### M4-L：主循环与历史
+
+**创建文件：** src/agent/agent-loop.ts；test/agent/agent-loop.test.ts。
+
+- [ ] 注入 ModelClient、批量工具执行器、ContextManager、HistoryStore、EventSink 和时钟。
+- [ ] 每次启动只追加一次用户消息，建立 runId；同会话第二个 run 请求明确拒绝。
+- [ ] 每轮执行“检查限制→应用 steer→准备上下文→请求模型→判断响应→执行工具→保存结果”。
+- [ ] 正常无工具响应先检查待应用 steer，无补充才以 model_stop 结束。
+- [ ] 最终队列检查与关闭 steer 接收入口使用一个同步临界操作；发现已接收补充则继续，只有队列为空才进入 closing，之后再等待异步收尾。
+- [ ] 助手工具调用先写入历史，再启动工具；每项结果按原调用顺序提交。
+- [ ] 普通工具错误作为结果继续；客户端重试耗尽、协议异常、截断、未知副作用和基础设施错误明确结束。
+- [ ] 流式展示与可发送历史分开；不提交残缺工具调用供后续请求使用。
+
+**验收 M4-L：** 脚本模型可完成 read→edit→bash 失败→edit→bash 成功→最终回答；所有工具结果关联正确；请求重试不造成第二次修改。
+
+### M4-C：运行限制、主动取消和清理
+
+**创建文件：** src/agent/run-control.ts；test/agent/run-control.test.ts。
+
+- [ ] 检查点位于上下文处理前后、模型请求前后、工具派发前和批次结束后。
+- [ ] maxTurns 计逻辑模型轮次，不计客户端内部 HTTP 重试或摘要请求；实际调用尝试另行统计。
+- [ ] maxToolCalls 计实际启动的工具；整批超过剩余额度时整批不执行，并补齐未执行结果。
+- [ ] maxDurationMs 使用可注入单调时钟，仅在检查点判断；绝不创建 Run 截止时间的中止定时器。
+- [ ] 用户 cancel() 幂等地标记 stopping 并触发 signal，停止新请求、新工具和重试等待。
+- [ ] 等待已启动操作完成清理，再记录 cancelled / unknown 等状态，最后释放活动 Run。
+- [ ] 首次停止原因保持稳定，不被后续清理错误静默覆盖。
+
+**验收 M4-C：** 假时钟越过总时长时，未返回的模型请求不被 Run 自动 abort；它返回后停止下一轮。主动取消能终止同一请求。工具额度不足不执行半批调用。清理前同会话仍不能启动第二个 Run。
+
+### M4-S：仅 steer 的输入队列
+
+**创建文件：** src/agent/steer-inbox.ts；test/agent/steer-inbox.test.ts；补充 agent-loop.test.ts。
+
+- [ ] steer 只入队，不并发修改历史；消息有稳定 ID 和接收顺序。
+- [ ] 安全检查点是在当前助手响应及其工具结果完整处理后、下一次模型请求前。
+- [ ] 每次消费当时队列的快照，按 FIFO 一并应用，连续修正可被模型同时看到。
+- [ ] 消费点后到达的消息留到下个检查点；最终纯文本响应之后也检查队列。
+- [ ] 发布 steer_queued 和 steer_applied，避免把“收到”误当作“模型已看到”。
+- [ ] 取消、失败、超限时把未应用消息保留在结果和会话中，不自动开始新任务。
+- [ ] 接收门关闭后，steer 返回 accepted=false 和 run_finishing/run_stopping；不返回成功后又遗漏。已返回 accepted=true 的消息必须应用，或进入该 Run 的未应用列表。
+- [ ] CLI 在 closing 期间保留未被接收的输入草稿并明确显示“当前运行收尾中，未提交”；不静默丢弃，也不自动创建后续任务。
+- [ ] 不实现 follow_up，也不靠另一次模型调用分类输入模式。
+
+**验收 M4-S：** 工具执行中追加的要求在下一轮出现一次；最终回答期间到达的 steer 不丢失；多个 steer 顺序正确；取消后的未应用消息可查询。阻塞最终记录落盘后提交消息，消息要么在关闭入口前被接收并继续应用，要么返回明确拒绝并保留草稿，不能出现 accepted=true 但最终快照没有它的情况。
+
+### M4-E：统一事件和最终结果
+
+**创建文件：** src/agent/event-publisher.ts；test/agent/events.test.ts。
+
+- [ ] 单个发布入口分配 Run 内单调递增 seq；并行回调不自行复用序号。
+- [ ] 转发模型增量、重试、工具执行和压缩事件，并生成 Run/Turn/steer 事件。
+- [ ] 关键历史持久化失败要停止后续副作用；界面等非关键观察者异常记录后隔离。
+- [ ] 先收尾、生成最终结果并完成关键记录，再发布 run_end、返回结果和释放运行锁。
+- [ ] 统一所有结束路径，保证仅一次最终结果；迟到的工具更新不能污染下一个 Run。
+- [ ] 汇总已知用量与 usageIncomplete，保留真实命令证据，不把 model_stop 标成测试必然成功。
+
+**验收 M4-E：** 正常、错误、取消、超限均恰有一个 run_end；事件与返回结果状态一致；一次失败工具事件后仍能继续修复；旧 Run 的事件不会改变新 Run 状态。
+
+**验证命令：** node node_modules/vitest/dist/cli.js --run test/agent。
+
+## 10. 模块五：上下文管理器
+
+### M5-T：上下文组装、估算与消息分组
+
+**创建文件：** src/context/manager.ts、token-estimator.ts、message-blocks.ts；test/context/token-estimator.test.ts、message-blocks.test.ts、manager.test.ts。
+
+- [ ] 实现 ContextManager.prepare；系统/项目规则、工具声明、摘要、保留历史都参与预算。
+- [ ] 输入预算 = contextWindow - maxOutputTokens - safetyMargin；数值不合法时报配置错误。
+- [ ] TokenEstimator 支持未来替换；首版保守估算 + 余量，结合提供方用量校准，明确估算不等于精确计数。
+- [ ] 摘要、裁剪或提示改变后使旧前缀用量参考失效，不能累加旧请求 totalTokens 冒充当前精确长度。
+- [ ] 将助手及全部关联工具结果作为完整交互块；从后向前选择合法保留范围。
+- [ ] 系统/项目规则和最新尚未响应的用户/steer 原文保留；原始历史不删除。
+- [ ] 保留消息中的 reasoningContent 完整发送，不能只删思考字段节省窗口。
+
+**验收 M5-T：** 混合中文、代码、工具 schema 和思考字段全部计入；切分后没有孤立工具结果；最新 steer 不被丢弃；已有摘要情况下不会重复发送已摘要历史。
+
+### M5-C：结构化滚动摘要
+
+**创建文件：** src/context/compactor.ts、summary-prompt.ts；test/context/compactor.test.ts。
+
+- [ ] 输入超出可用预算时选定旧消息前缀，以“旧摘要 + 新需压缩内容”生成新摘要。
+- [ ] 摘要请求使用 purpose=summary、同一模型、无工具声明、thinking=disabled、独立输出上限。
+- [ ] 材料序列化为普通资料文本，不伪造待执行工具调用；保留命令、退出码和关键错误，限制冗长日志。
+- [ ] 固定摘要字段：目标、约束、已完成/进行中/失败或未验证、关键决策、文件定位、验证证据、下一步。
+- [ ] 为摘要请求单独计算输入预算：contextWindow - summaryMaxOutputTokens - safetyMargin，并计入摘要说明、旧摘要和本段材料；不能沿用主请求的输出预算。
+- [ ] 待压缩前缀过大时，按完整交互块分段，依次执行“已有摘要 + 下一段材料 → 新摘要”。每条源消息只属于一段，覆盖边界连续；一次 prepare 最多四次逻辑摘要调用。
+- [ ] 单个工具结果过大时，对摘要材料保留命令、状态、错误及日志位置并裁剪冗长内容；单个必要用户消息仍无法放入，或四次摘要不足以覆盖目标前缀时，明确返回 context_error，不发送超限请求。
+- [ ] 文件修改和验证状态以工具结果为依据，不能将调用意图或模型自述当作已完成。
+- [ ] 正常且完整、非空、符合结构的摘要才能成为 checkpoint；失败、取消、length 保留旧检查点。
+- [ ] 摘要成功后重建上下文并再次估算；必要保留内容仍超预算时返回 context_error，不能无限摘要。
+- [ ] 所有分段都成功后才提交新的 checkpoint；中途失败保留原检查点。已发生的各段摘要用量通过事件及错误元数据保留，不能因未提交而漏记。
+- [ ] 摘要中的路径和结论用于定位；实际 edit 前仍以当前读取原文为准。
+
+**验收 M5-C：** 多次压缩保留约束和未完成任务；摘要失败后旧检查点逐字不变；摘要工具调用或残缺摘要被拒绝；一条巨大必要消息不会导致无限请求。使用超过两个窗口的旧历史夹具，断言每次摘要请求均满足其输入预算、覆盖不重不漏、总逻辑摘要调用不超过四次；超出上限明确失败，原 checkpoint 不变。
+
+### M5-I：Loop 集成、取消和检查点提交
+
+**修改文件：** src/agent/agent-loop.ts、src/context/manager.ts；补充 manager.test.ts 和 agent-loop.test.ts。
+
+- [ ] 在消息配对完成的检查点调用 prepare，摘要使用固定 history version。
+- [ ] 新 checkpoint 成功写入 HistoryStore 后才用于后续请求；原始日志仍保留。
+- [ ] 摘要期间 steer 入队；Loop 在后续安全检查点应用后重新组装和检查预算，不修改正在生成的旧前缀。
+- [ ] 摘要支持同一个 Run 的手动取消；总 Run 时长仍在返回后检查，不加到期计时器。
+- [ ] 每个摘要分段调用前后执行 checkRunLimit；检查点超限时停止后续分段，保留原 checkpoint 和已知用量。
+- [ ] 发布 compaction_start/end，记录前后估算及实际摘要用量。
+- [ ] 首版预先压缩；提供方上下文超限明确失败，自动 compact-and-retry 与手动 /compact 留作后续扩展，不改变模块四的输出截断停止规则。
+
+**验收 M5-I：** 压缩后下一轮使用新摘要且无重复尾部；压缩期间追加的 steer 后续应用一次；取消不写入半成品检查点；摘要用量进入 Run 汇总。
+
+**验证命令：** node node_modules/vitest/dist/cli.js --run test/context test/agent。
+
+## 11. 模块六：会话持久化与 CLI
+
+### M6-J：JSONL 与 SessionManager
+
+**创建文件：** src/session/jsonl-store.ts、session-manager.ts；test/session/jsonl-store.test.ts、session-manager.test.ts。
+
+- [ ] SessionStore 按 sessionId 管理原始条目；JSONL 每条带 schemaVersion、entryId、sessionId、时间、关联 Run。
+- [ ] 保存会话元数据、已提交消息、Run 开始/结束、steer 接收/应用、工具状态、压缩检查点。
+- [ ] 模型 token 增量默认只用于界面，不逐 token 追加原始历史；完整响应才提交。
+- [ ] 同会话写入串行；工具意图及关键结果追加完成后才继续副作用或报告最终结束。
+- [ ] 正式支持恢复的存储要在关键边界刷新到磁盘；写入失败明确失败，不静默降级为已保存。
+- [ ] 状态默认放在 .fishcode 而非目标源码目录；路径和 sessionId 不允许逃逸状态根。
+- [ ] 将 HistoryStore 接口接入真实存储，不让模型客户端负责会话文件 I/O。
+
+**验收 M6-J：** 重启后可重建完整消息及当前检查点；并发追加不交错行；未提交模型片段不出现在可发送历史；存储失败后新工具执行次数为 0。
+
+### M6-R：恢复与未知副作用
+
+**创建文件：** src/session/recovery.ts；test/session/recovery.test.ts。
+
+- [ ] 校验 schemaVersion、条目关联和消息配对；不支持的版本明确拒绝。
+- [ ] 末尾不完整一行可报告并隔离，保留原文件以便诊断；中间损坏不得直接跳过冒充正常。
+- [ ] 崩溃前缺少 outcome 的 tool intent 记为 unknown；绝不自动执行 edit/write/bash 来补齐。
+- [ ] 为模型上下文中的未完成调用补充明确的中断/未知状态，保留其原始记录；继续前提示待核查事实。
+- [ ] 已完成的工具结果不重放；未应用 steer 保留并等待用户显式继续。
+- [ ] 使用原始历史 + 最近有效 checkpoint 重建上下文，不信任半成品摘要。
+
+**验收 M6-R：** 尾部半行可诊断；未知版本不启动；崩溃在写入后、结果保存前的恢复不会再次写文件；恢复后工具消息 ID 全部配对。
+
+### M6-C：CLI 装配
+
+**创建文件：** src/cli/main.ts、commands.ts、render.ts；test/cli/cli.test.ts；完善 README.md。
+
+- [ ] 参数支持 --workspace、--session、--prompt；同进程交互输入在空闲时启动，在运行时走 steer。
+- [ ] main.ts 在首次请求前读取 workspace/AGENTS.md（存在时）作为项目规则传入 ContextManager；规则内容不静默截断，超预算明确报错。
+- [ ] 支持 /cancel、/exit、/continue；Ctrl+C 在运行时取消，在空闲时退出。退出前等待子进程与记录清理。
+- [ ] /continue 表示显式续接上次中断任务，在新 Run 中按顺序应用此前未应用 steer，并先核查 unknown 工具结果；普通新任务不自动继承待应用队列。不自动重放工具。
+- [ ] closing/stopping 期间的输入明确告知未提交，保存在 CLI 草稿中；空闲后由用户重发或续接，不自动变成 follow_up。
+- [ ] 渲染模型文本、工具状态、待应用/已应用 steer、压缩状态和最终停止原因；不把 reasoning_content 全量打印为默认日志。
+- [ ] 恢复会话时显示中断和待核查状态；不自动继续历史中断任务。
+- [ ] 明确非交互退出码：0=model_stop，1=运行失败，2=配置/参数错误，3=运行限制停止，130=用户取消。退出码 0 仅表示循环正常停止。
+- [ ] 读取配置并创建模型、注册四工具、构建上下文和会话实例；核心模块不反向依赖 CLI。
+- [ ] README 提供 PowerShell 和 Bash 的启动示例、依赖检查方式、已验证范围和限制。
+
+**验收 M6-C：** 启动参数正确；流式渲染不阻止 steer 输入；运行中追加不触发第二个 Run；Ctrl+C 后无活动子进程；恢复日志可继续提问。
+
+**验证命令：** node node_modules/vitest/dist/cli.js --run test/session test/cli；npm run check。
+
+## 13. 集成验收、实施节奏与交付
+
+### 13.1 确定性编码闭环
+
+**创建文件：** test/integration/coding-loop.test.ts、resume-session.test.ts；临时创建示例项目及 node:test 校验。
+
+- [ ] 用 ScriptedModel 驱动真实 read/edit/write/bash，在临时项目中完成定位→读取→修改→检查失败→修复→检查成功。
+- [ ] 至少一项集成用本地 HTTP/SSE 测试服务连接实际 SDK 和 DeepSeekClient，验证协议适配而非只测 Mock。
+- [ ] 保留命令输出、退出码、代码差异、事件和会话文件作为证据；检查命令使用 node --test 指定测试文件。
+- [ ] 增加取消、恢复与压缩后继续用例，断言不重复修改、工具结果配对和用户约束保留。
+- [ ] 用例只操作临时目录，无真实 Key，不调用收费 API，不修改 FishCode/Pi 源码作为目标夹具。
+
+**成功标准：**
+
+1. 目标文件实际修改正确，指定测试退出码为 0。
+2. 模型响应、工具调用、文件效果和最终记录能够互相对应。
+3. 故障分支明确返回失败/取消/超限，不把任务误标为验证通过。
+4. 本地 SDK/SSE、Bash 进程树、会话恢复和上下文压缩的实际运行结果分别列明。
+5. 单元测试、集成测试和 npm run check 全部通过；缺失环境导致的跳过明确列为未验收。
+
+**验证命令：** node node_modules/vitest/dist/cli.js --run test/integration；npm run check。最终只在 FishCode 运行以上命令，不运行 Pi 的整仓测试。
+
+### 13.2 真实模型效果验收（独立后续步骤）
+
+- 单独显式启用真实 DeepSeek；不得由默认测试或启动安装自动触发。
+- 准备固定仓库版本、任务、预算和校验器，记录任务成功数/总数、人工介入、耗时、用量及失败原因。
+- 工程模拟闭环通过，不等于真实模型已能自主完成相同任务；报告分别陈述。
+- 可从“定位代码、修复小缺陷、增加测试、跨文件修改”四类任务开始。
+- 后续验证生成完整前后端应用时，增加真实接口、持久化和浏览器端到端校验；目前不宣称已完成。
+
+### 13.3 每个任务的执行节奏
+
+- [ ] 读取本任务涉及的文件和适用规则，核对相邻模块接口。
+- [ ] 先写表中验收行为的失败测试，并运行确认失败原因正确。
+- [ ] 实现满足该测试的最小功能。
+- [ ] 运行对应模块测试并修复问题。
+- [ ] 运行 npm run check，检查完整输出。
+- [ ] 对照本计划逐项确认验收；只有证据齐备才能勾选。
+- [ ] 用户要求提交时才显式暂存本任务文件并提交；本计划不要求自动 commit。
+
+### 13.4 阶段完成定义
+
+| 阶段 | 交付结果 |
+|---|---|
+| A：F0 + M1 + M2 | 有类型的模型调用与工具调度，可用假响应验证 |
+| B：M3 + M4 | 四工具与多轮循环，可取消、可补充、可限制、可追查 |
+| C：M5 | 长会话可压缩且保留约束、工具配对和思考协议 |
+| D：M6 + 集成验收 | CLI 可使用，会话可恢复，确定性编码闭环有证据 |
+| E：独立真实验收 | 获得真实 DeepSeek 成功率与成本数据，而非预设指标 |
+
+## 14. 参考实现与资料
+
+以下仅用于理解机制和核对协议；FishCode 的自有接口以本计划为准。
+
+- Pi AgentLoop：E:/Code/pi/packages/agent/src/agent-loop.ts
+- Pi Agent 状态、steer 和取消：E:/Code/pi/packages/agent/src/agent.ts
+- Pi 工具接口：E:/Code/pi/packages/agent/src/types.ts
+- Pi 四工具与可替换底层操作：E:/Code/pi/packages/coding-agent/src/core/tools/
+- Pi 压缩实现：E:/Code/pi/packages/coding-agent/src/core/compaction/compaction.ts
+- Pi 压缩说明：E:/Code/pi/packages/coding-agent/docs/compaction.md
+- [DeepSeek 接入](https://api-docs.deepseek.com/)
+- [DeepSeek 工具调用](https://api-docs.deepseek.com/guides/tool_calls/)
+- [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)
+- [DeepSeek 错误码](https://api-docs.deepseek.com/quick_start/error_codes/)
+
+实施前核对所选模型当前能力和安装后的 SDK 类型；不要将旧模型标识、上下文窗口或第三方兼容行为当作固定事实。
+
