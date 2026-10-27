@@ -2,8 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: 实施时使用 superpowers:executing-plans 按任务顺序推进；用户明确选择子代理执行时，再使用 superpowers:subagent-driven-development。步骤使用 - [ ] 跟踪。未经用户要求，不提交 Git。
 >
-> 文档日期：2026-10-27（Asia/Shanghai）。项目根目录：E:/Code/FishCode。
-> 当前交付仅为本计划，下面列出的代码文件、测试、功能和指标均为待实现，不代表已经存在或通过验收。
+> 文档日期：2026-10-28（Asia/Shanghai）。项目根目录：E:/Code/FishCode。
+> F0 已于 2026-10-28 完成开发与阶段验收，证据见第 5.5 节和 README.md；其余未勾选任务、功能与指标仍为待实现或待验证。
 
 **Goal:** 参考 Pi，自主实现一个可以在真实仓库中读取代码、执行 Bash、编辑与写入文件的单 Agent Coding Agent，深入掌握 Agent loop、工具调度与上下文管理。
 
@@ -74,7 +74,7 @@
 | 检查 | Biome + tsc --noEmit | 格式、静态检查、类型检查 |
 | 命令环境 | Bash | Linux/WSL，或 Windows 上显式配置的 Git Bash |
 
-候选精确版本来源于已读取的 Pi package.json：openai 7.19.0、typebox 1.3.27、diff 8.0.4、vitest 4.1.12、typescript 7.0.2、@types/node 22.19.19、@biomejs/biome 2.3.5。这些是选型起点，不是已完成安装或联网可用性验证。任务 F0 要核对可安装性、Node 兼容性和实际类型后固定版本；任何替换必须更新本表和锁文件。
+精确版本最初参考已读取的 Pi package.json：openai 7.19.0、typebox 1.3.27、diff 8.0.4、vitest 4.1.12、typescript 7.0.2、@types/node 22.19.19、@biomejs/biome 2.3.5。F0 已于 2026-10-28 核对 npm 发布元数据与 Node 要求，以禁用生命周期脚本的方式安装上述全部版本并生成锁文件，未替换候选值；SDK 实际类型核对记录见 README.md。任何后续替换必须更新本表和锁文件。
 
 SDK 的 DeepSeek 扩展字段不能靠猜测：安装后检查实际声明，适配器显式保留 reasoning_content。不要为迁就类型而删除思考模式或工具功能。
 
@@ -107,7 +107,7 @@ SDK 的 DeepSeek 扩展字段不能靠猜测：安装后检查实际声明，适
 
 ## 4. 整体代码框架
 
-下列均是计划创建的文件。测试夹具优先在测试中写入临时目录；稳定文本夹具可保留在 test/fixtures。
+下列为完整首版蓝图，包含 F0 已创建文件与后续计划文件；当前完成范围以第 5 节和 README.md 为准。测试夹具优先在测试中写入临时目录；稳定文本夹具可保留在 test/fixtures。
 
 ~~~text
 FishCode/
@@ -243,28 +243,169 @@ FishCode/
 
 ## 5. F0：项目基础、配置与共享协议
 
-**创建文件：** 根配置文件、README.md、.env.example；src/shared 全部文件；src/config 两个文件；test/config/load-config.test.ts 和 test/helpers 全部文件。
+**阶段目标：** 建立可检查的 TypeScript ESM 项目、配置入口及统一共享协议。本阶段只完成基础与声明，不实现配置读取、配置校验、模型客户端、工具执行或 AgentLoop。
 
-**输入/输出：** 产出第 5 节的全部自有协议、loadConfig(env, configPath)、可注入时钟与模拟接口；后续模块从这些文件导入，禁止各自重复定义同名类型。
+**范围确认（2026-10-28）：** 使用下表固定字段名；只创建 loadConfig 入口；不创建或实现 ScriptedModel、FakeTransport、FakeClock、InMemoryHistory；最后执行本阶段验收。F0 实现步骤已按验收证据勾选，后续接续事项仍未实现。
 
-- [ ] F0-1：建立 package.json，type=module、engines.node>=22.19.0、启动入口 node src/cli/main.ts；首版不要求构建产物。
-- [ ] F0-2：核对候选依赖可用性、Node 兼容性及 SDK 实际类型，以精确版本安装并生成锁文件。安装不执行生命周期脚本。
-- [ ] F0-3：配置 strict、NodeNext、noEmit、allowImportingTsExtensions、erasableSyntaxOnly；将源码、测试与 Vitest 配置纳入检查。
-- [ ] F0-4：定义消息、调用、事件、会话和上下文协议；未知外部数据通过边界校验，不使用 any。
-- [ ] F0-5：先写配置测试，再实现环境变量覆盖、数值范围、缺少凭证/模型/窗口时报错；避免把完整配置或凭证打印出来。
-- [ ] F0-5a：按第 3.1 节实现 settings.json 与环境变量映射；解析错误和非法版本不得静默忽略。
-- [ ] F0-6：提供 npm run check（Biome + tsc --noEmit），配置 Vitest 的模块测试范围；没有自动真实模型测试。
-- [ ] F0-7：创建 ScriptedModel、FakeTransport、FakeClock、InMemoryHistory 测试辅助实现。
-- [ ] F0-8：README 写明 Git Bash/WSL 条件、配置说明、运行方式、当前完成范围和复用来源。
+### 5.1 文件与交付边界
 
-**验收：**
+| 文件 | 本阶段交付 |
+|---|---|
+| package.json、package-lock.json | 单 package ESM、精确依赖版本、锁文件、启动及检查命令 |
+| tsconfig.json、biome.json、vitest.config.ts | 类型、静态检查、格式与离线测试范围配置 |
+| .gitignore、.env.example、README.md | 忽略规则、无有效凭证的变量示例、环境与当前范围说明 |
+| src/shared/messages.ts | Message、ToolCall、TokenUsage |
+| src/shared/tools.ts | ToolDefinition、PreparedToolCall、ToolExecutionContext、ToolResult |
+| src/shared/runs.ts | RunLimits、RunState、RunResult、SteerMessage、SteerReceipt；可注入时钟接口声明 |
+| src/shared/events.ts | AgentEvent 判别联合、EventSink 接口声明 |
+| src/shared/context.ts | HistorySnapshot、ContextCheckpoint、ContextResult；ContextManager 接口声明 |
+| src/shared/sessions.ts | SessionMetadata、SessionEntry；HistoryStore、SessionStore 接口声明 |
+| src/shared/errors.ts | AppError 及错误分类、停止原因类型声明 |
+| src/config/defaults.ts | 第 3.1 节已给定的默认常量及配置类型；不提供合并或校验逻辑 |
+| src/config/load-config.ts | loadConfig 的唯一导出入口与明确的未实现行为 |
 
-- 配置优先级与所有默认值可被测试验证；窗口小于输出预算与安全余量时拒绝启动。
-- .env、会话、日志、node_modules 不进入版本控制；.env.example 没有有效凭证。
-- TypeScript/检查命令无错误、警告；测试辅助实现不导入 Pi 运行时。
-- 候选依赖是否实际安装有明确记录，未安装不能标记通过。
+第 4 节目录树仍表示完整首版蓝图，不表示所有文件都属于 F0。test/config/load-config.test.ts、test/helpers 下四个文件及 src/model/types.ts 均留待后续任务创建；F0 不为尚未实现的行为创建占位测试或空助手文件。
 
-**验证命令：** npm run check；node node_modules/vitest/dist/cli.js --run test/config/load-config.test.ts。
+### 5.2 固定共享协议
+
+统一使用 camelCase；标识统一为 messageId、toolCallId、runId、sessionId。适用但未知的值使用 null，列表无内容时使用空数组；不同 role/type 的适用字段通过判别联合限定。后续模块从共享文件导入，不重复定义或改用 id、name、args 等别名。
+
+| 协议 | 固定字段名 |
+|---|---|
+| Message | messageId、role、content、reasoningContent、toolCalls、toolCallId、createdAt |
+| ToolCall | toolCallId、toolName、argumentsJson |
+| TokenUsage | inputTokens、outputTokens、totalTokens、cacheHitTokens、cacheMissTokens |
+| ToolDefinition | toolName、description、parametersSchema、executionMode、execute |
+| PreparedToolCall | toolCallId、toolName、arguments |
+| ToolExecutionContext | sessionId、runId、workspaceRoot、signal |
+| ToolResult | toolCallId、toolName、status、sideEffectStatus、content、details、error、startedAt、finishedAt |
+| RunLimits | maxTurns、maxToolCalls、maxDurationMs |
+| RunState | sessionId、runId、status、turnCount、toolCallCount、startedAt |
+| RunResult | sessionId、runId、stopReason、modelFinishReason、finalMessageId、usage、usageIncomplete、modelAttemptCount、toolResults、unappliedSteers、error、startedAt、finishedAt、durationMs |
+| SteerMessage | steerId、content、receivedAt |
+| SteerReceipt | steerId、runId、accepted、rejectReason |
+| AgentEvent | sessionId、runId、seq、type、timestamp、payload |
+| HistorySnapshot | sessionId、historyVersion、messages、checkpoint |
+| ContextCheckpoint | checkpointId、historyVersion、coveredThroughMessageId、summary、createdAt |
+| ContextResult | historyVersion、messages、checkpoint、estimatedInputTokens、inputBudgetTokens |
+| SessionMetadata | sessionId、schemaVersion、workspaceRoot、createdAt、updatedAt |
+| SessionEntry | schemaVersion、entryId、sessionId、runId、timestamp、type、payload |
+| AppError | code、message、retryable、details |
+
+AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别联合：
+
+| 事件类型 | payload 固定字段名 |
+|---|---|
+| run_start | limits |
+| run_end | result |
+| turn_start | turnIndex |
+| turn_end | turnIndex、finishReason |
+| model_delta | requestId、attemptId、channel、text |
+| model_retry | requestId、attemptId、nextAttemptId、delayMs、error |
+| model_end | requestId、attemptId、purpose、finishReason、usage |
+| tool_start | toolCallId、toolName |
+| tool_update | toolCallId、content |
+| tool_end | result |
+| steer_queued | steer |
+| steer_applied | steerId、messageId |
+| compaction_start | historyVersion、estimatedInputTokens |
+| compaction_end | checkpointId、estimatedInputTokensBefore、estimatedInputTokensAfter、usage、error |
+
+**协议语义约束：**
+
+- argumentsJson 是模型返回的原始 JSON 字符串；arguments 是后续调用管线解析并校验后的参数，不能混用。
+- reasoningContent 属于保留消息的一部分；对接 DeepSeek 时由适配器映射 reasoning_content。
+- 用量未知不能填零；cacheHitTokens、cacheMissTokens 是输入用量细分，汇总时不重复相加。
+- ToolResult.status 与 sideEffectStatus 分别表达执行结果和真实副作用；失败或取消不等于没有修改。
+- RunResult.stopReason、modelFinishReason 和命令结果分别记录；model_stop 不表示业务验证通过。
+- ToolDefinition.execute 与 ToolExecutionContext.signal 只用于内存运行时，不进入模型声明或会话序列化。
+- seq 由后续事件发布入口统一分配；F0 只声明字段，不实现发布或计数逻辑。
+- EventSink 只声明事件接收方法；时钟接口只声明单调时间、日志时间和可取消等待能力；ContextManager、HistoryStore、SessionStore 只声明准备上下文、读取/追加历史和提交检查点等边界，不实现类或存储。
+- 共享类型不依赖 SDK 响应类型；扩展数据使用 unknown 或可序列化 JSON 类型，不使用 any。运行时边界校验留在对应模块实现。
+
+### 5.3 配置入口约定
+
+- 唯一入口为 loadConfig(env, configPath?)，异步返回类型为 Promise<ResolvedConfig>。env 是显式传入的环境变量映射，configPath 是可选配置路径。
+- ResolvedConfig 按第 3.1 节分为 model、tools、run、context 四组。defaults.ts 只声明类型和已知默认常量，不伪造 API Key、模型名或 contextWindow。
+- 入口可正常导入，导入时不读取文件、不访问网络、不读取或打印凭证、不创建状态目录。
+- 调用时明确拒绝，错误使用 AppError 字段，code 固定为 config_not_implemented、message 固定为“配置读取与校验尚未实现”、retryable 为 false、details 为 null。不能返回未经校验的默认配置冒充加载成功。
+- settings.json、.env 加载、环境变量映射与覆盖、路径解析、数值/版本/凭证/上下文预算校验，全部留待后续配置任务实现；本阶段不创建这些行为的测试。
+
+### 5.4 具体执行步骤
+
+按 F0-1 至 F0-8 顺序执行；每步完成后记录证据，最后统一验收。第 13.3 节的失败测试流程适用于后续行为实现；本阶段的类型声明和入口骨架不强行增加行为测试。
+
+**F0-1：建立项目清单与忽略规则**
+
+- [x] 检查 Node.js 与 npm 版本，确认 Node.js >=22.19.0；记录当前文件及 Git 状态，保留已有内容。
+- [x] 建立 package.json，设置 type=module、engines.node>=22.19.0；启动命令指向 node src/cli/main.ts，不创建空 CLI。README 明确 CLI 在 M6 前不可运行。
+- [x] 建立 .gitignore，排除 node_modules、.env 及其他含凭证的环境文件、会话和日志；保留 .env.example。
+
+**F0-2：核对并安装依赖**
+
+- [x] 以第 3 节候选版本为起点，核对发布可用性、Node.js 兼容性及实际导出类型；运行时依赖为 openai、typebox、diff，开发依赖为 typescript、@types/node、vitest、@biomejs/biome。
+- [x] 使用精确版本和 npm install --ignore-scripts 安装并生成 package-lock.json；不执行依赖生命周期脚本。
+- [x] 阅读安装后的 SDK 声明，记录流式响应、取消、超时、重试及传输注入点；只核对类型，不实现适配器或请求逻辑。版本替换同步更新第 3 节及锁文件。
+
+**F0-3：先配置检查工具**
+
+- [x] 建立 tsconfig.json，开启 strict、NodeNext、noEmit、allowImportingTsExtensions、erasableSyntaxOnly；包含 src、test 和 vitest.config.ts。
+- [x] 建立 biome.json，配置格式与静态检查；提供 npm run check，执行 Biome 检查和 tsc --noEmit，失败时返回非零退出码。
+- [x] 建立 vitest.config.ts，范围限定为本地 test 下的模块测试，不自动访问真实 DeepSeek、不加载真实凭证；当前没有测试文件时明确记录，不把空测试运行当作通过。
+
+**F0-4：创建共享协议声明**
+
+- [x] 按第 5.1 节的文件归属和第 5.2 节的字段表定义共享类型，使用顶层 import、显式 .ts 路径和可擦除 TypeScript 语法。
+- [x] 定义 Message 与 AgentEvent 的判别联合，以及嵌套的 ToolCall、TokenUsage、ToolResult、RunResult 等引用；已确定字段名不得另起别名。
+- [x] 声明 EventSink、时钟、ContextManager、HistoryStore、SessionStore 接口，检查依赖方向；不创建执行器、事件发布器、时钟实现或存储实现。
+
+**F0-5：仅创建配置入口**
+
+- [x] 在 defaults.ts 声明配置类型并整理第 3.1 节已知默认常量，不添加配置读取、合并或校验函数。
+- [x] 在 load-config.ts 创建第 5.3 节约定的 loadConfig 入口，保证导入无副作用，调用明确报告 config_not_implemented。
+- [x] 不创建 test/config/load-config.test.ts；配置优先级、非法输入、缺失必填项和窗口预算测试随配置行为一起实现。
+
+**F0-6：明确测试辅助实现的后续归属**
+
+- [x] 本阶段不创建或实现 test/helpers/scripted-model.ts、fake-transport.ts、fake-clock.ts、in-memory-history.ts，也不引入 Pi 运行时替代它们。
+- [x] 按第 5.6 节记录后续创建时点；不因本阶段缺少这些助手而增加模拟模型、传输或历史实现。
+
+**F0-7：完善示例与文档**
+
+- [x] .env.example 列出第 3.1 节规定的七个环境变量，使用占位值，不包含有效凭证，并说明当前 loadConfig 尚未读取它们。
+- [x] README 写明 Node.js、Git Bash/WSL 条件、精确依赖安装与检查命令、默认配置设计、未来运行方式和复用来源；不自动安装 Bash。
+- [x] README 分别标明已完成的基础/协议、尚未实现的配置行为、四个测试助手和后续模块，避免将计划示例描述成可运行功能。
+
+**F0-8：最后执行阶段验收**
+
+- [x] 在 FishCode 根目录运行 npm ls --depth=0，确认安装结果与精确版本记录一致；缺失或安装失败必须列为未验收。
+- [x] 运行 npm run check，查看完整输出，修复全部错误、警告和提示；退出码必须为 0。
+- [x] 对照第 5.2 节逐项检查协议与事件字段、嵌套引用及依赖方向，确认没有重复定义、any、动态 import 或 Pi 运行时依赖。
+- [x] 检查 loadConfig 的导出、返回类型、无导入副作用和明确未实现行为；只确认入口骨架，不报告配置加载或校验通过。
+- [x] 检查 .gitignore 与 .env.example，确认凭证、会话、日志和 node_modules 不进入版本控制；不为验证忽略规则创建真实凭证。
+- [x] 运行 git diff --check 并检查 git status --short，确认本阶段修改范围符合第 5.1 节，四个测试助手和配置行为测试未创建。
+- [x] 记录已验收项、失败/未验收项和后续项；证据齐备才勾选步骤。不运行 npm run build、npm test、无测试文件的 Vitest 或真实 API 请求，不提交 Git。
+
+### 5.5 阶段完成标准
+
+- 工程依赖实际安装并固定版本，锁文件存在；npm run check 通过且无错误、警告和提示。
+- 共享协议与事件 payload 使用第 5.2 节固定字段名，类型引用一致，后续模块可从唯一声明位置导入。
+- loadConfig 入口已建立，调用明确报告尚未实现；默认常量存在不等于配置读取、校验已完成。
+- 忽略规则和无有效凭证的示例文件齐备，README 对当前能力与后续任务的说明一致。
+- 四个测试助手、配置行为及其测试明确留待后续；本阶段没有行为测试时如实记录，不计作测试通过。
+
+**验收记录（2026-10-28）：** Windows、Node v24.14.0、npm 11.11.0；七个精确版本直接依赖实际安装，npm ls --depth=0 和 npm run check 均退出 0，Biome 检查 13 个文件，TypeScript 无错误、警告或提示。临时编译验收核对 19 组协议及 14 类事件 payload 的全部字段；Node 入口验收确认声明可导入、默认值一致、loadConfig 不读取传入环境变量并明确拒绝，不创建配置文件。忽略规则、未创建文件范围及独立只读审查均已核对；git diff --check 通过，无 Git 提交。临时脚本不纳入项目测试；行为测试尚未创建，真实模型与后续模块未验收。
+
+**已执行验证命令：** npm ls --depth=0；npm run check；临时入口/字段类型验收；git check-ignore；git diff --check；git status --short。Node 22 与其他操作系统未实际验收。
+
+### 5.6 后续接续事项（不属于 F0 验收）
+
+| 后续任务 | 承接内容与时点 |
+|---|---|
+| 配置读取与校验 | 后续单独实现 defaults.ts/load-config.ts 的读取、合并和校验行为，并先写 test/config/load-config.test.ts；在依赖真实配置的客户端装配与 M6 启动验收前完成。测试覆盖优先级、默认值、文件错误、版本、凭证及主请求/摘要预算 |
+| M1-P | 创建 src/model/types.ts 和 FakeTransport，再进行模型适配测试；客户端单元测试显式注入配置，不依赖尚未实现的 loadConfig |
+| M1-R | 创建 FakeClock，支持确定性退避、超时与取消测试；M4-C 复用单调时间能力 |
+| M4-L | 创建 ScriptedModel 和 InMemoryHistory，再开展多轮循环测试；后续模块复用，不导入 Pi 运行时 |
 
 ## 6. 模块一：DeepSeek 客户端
 

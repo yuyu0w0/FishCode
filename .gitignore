@@ -1,0 +1,12 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.fishcode/
+sessions/
+logs/
+*.log
+*.jsonl
+dist/
+coverage/
+.superpowers/
