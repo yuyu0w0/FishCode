@@ -1,0 +1,79 @@
+import type { RunLimits } from "../shared/runs.ts";
+
+export interface ModelConfig {
+	readonly apiKey: string;
+	readonly baseURL: string;
+	readonly model: string;
+	readonly contextWindow: number;
+	readonly maxOutputTokens: number;
+	readonly requestTimeoutMs: number;
+	readonly maxRetries: number;
+	readonly retryBaseDelayMs: number;
+	readonly retryMaxDelayMs: number;
+	readonly retryJitterMaxMs: number;
+	readonly thinking: "enabled" | "disabled";
+	readonly reasoningEffort: "high";
+}
+
+export interface ToolsConfig {
+	readonly maxConcurrency: number;
+	readonly readDefaultLines: number;
+	readonly readMaxOutputBytes: number;
+	readonly bashDefaultTimeoutMs: number;
+	readonly bashMaxTimeoutMs: number;
+	readonly bashPath: string | null;
+}
+
+export interface ContextConfig {
+	readonly contextSafetyMarginTokens: number;
+	readonly keepRecentTokens: number;
+	readonly summaryMaxOutputTokens: number;
+	readonly maxSummaryCallsPerPrepare: number;
+}
+
+export interface ResolvedConfig {
+	readonly model: ModelConfig;
+	readonly tools: ToolsConfig;
+	readonly run: RunLimits;
+	readonly context: ContextConfig;
+}
+
+export type ConfigEnvironment = Readonly<Record<string, string | undefined>>;
+
+// Directory name only; no home resolution or filesystem access happens in F0.
+export const DEFAULT_STATE_DIRECTORY_NAME = ".fishcode";
+
+// Missing API key, model and context window deliberately have no default values.
+export const MODEL_DEFAULTS = {
+	baseURL: "https://api.deepseek.com",
+	maxOutputTokens: 8192,
+	requestTimeoutMs: 120000,
+	maxRetries: 2,
+	retryBaseDelayMs: 1000,
+	retryMaxDelayMs: 10000,
+	retryJitterMaxMs: 250,
+	thinking: "enabled",
+	reasoningEffort: "high",
+} as const satisfies Omit<ModelConfig, "apiKey" | "model" | "contextWindow">;
+
+export const TOOLS_DEFAULTS = {
+	maxConcurrency: 4,
+	readDefaultLines: 200,
+	readMaxOutputBytes: 32768,
+	bashDefaultTimeoutMs: 120000,
+	bashMaxTimeoutMs: 600000,
+	bashPath: null,
+} as const satisfies ToolsConfig;
+
+export const RUN_DEFAULTS = {
+	maxTurns: 30,
+	maxToolCalls: 100,
+	maxDurationMs: 600000,
+} as const satisfies RunLimits;
+
+export const CONTEXT_DEFAULTS = {
+	contextSafetyMarginTokens: 2048,
+	keepRecentTokens: 20000,
+	summaryMaxOutputTokens: 2048,
+	maxSummaryCallsPerPrepare: 4,
+} as const satisfies ContextConfig;

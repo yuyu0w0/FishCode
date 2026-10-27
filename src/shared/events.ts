@@ -1,0 +1,62 @@
+import type { AppError } from "./errors.ts";
+import type { ModelFinishReason, TokenUsage } from "./messages.ts";
+import type { RunLimits, RunResult, SteerMessage } from "./runs.ts";
+import type { ToolResult } from "./tools.ts";
+
+export type RequestPurpose = "agent" | "summary";
+export type ModelDeltaChannel = "content" | "reasoningContent" | "argumentsJson";
+
+interface EventPayloads {
+	run_start: { readonly limits: RunLimits };
+	run_end: { readonly result: RunResult };
+	turn_start: { readonly turnIndex: number };
+	turn_end: { readonly turnIndex: number; readonly finishReason: ModelFinishReason | null };
+	model_delta: {
+		readonly requestId: string;
+		readonly attemptId: string;
+		readonly channel: ModelDeltaChannel;
+		readonly text: string;
+	};
+	model_retry: {
+		readonly requestId: string;
+		readonly attemptId: string;
+		readonly nextAttemptId: string;
+		readonly delayMs: number;
+		readonly error: AppError;
+	};
+	model_end: {
+		readonly requestId: string;
+		readonly attemptId: string;
+		readonly purpose: RequestPurpose;
+		readonly finishReason: ModelFinishReason | null;
+		readonly usage: TokenUsage;
+	};
+	tool_start: { readonly toolCallId: string; readonly toolName: string };
+	tool_update: { readonly toolCallId: string; readonly content: string };
+	tool_end: { readonly result: ToolResult };
+	steer_queued: { readonly steer: SteerMessage };
+	steer_applied: { readonly steerId: string; readonly messageId: string };
+	compaction_start: { readonly historyVersion: number; readonly estimatedInputTokens: number };
+	compaction_end: {
+		readonly checkpointId: string | null;
+		readonly estimatedInputTokensBefore: number;
+		readonly estimatedInputTokensAfter: number | null;
+		readonly usage: TokenUsage;
+		readonly error: AppError | null;
+	};
+}
+
+export type AgentEvent = {
+	[Type in keyof EventPayloads]: {
+		readonly sessionId: string;
+		readonly runId: string;
+		readonly seq: number;
+		readonly type: Type;
+		readonly timestamp: string;
+		readonly payload: EventPayloads[Type];
+	};
+}[keyof EventPayloads];
+
+export interface EventSink {
+	publish(event: AgentEvent): Promise<void>;
+}
