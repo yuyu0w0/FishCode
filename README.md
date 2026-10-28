@@ -2,7 +2,7 @@
 
 FishCode 是使用 TypeScript 和 Node.js 自主实现的单 Agent 编码 CLI。完整规格和任务见 [Plan.md](Plan.md)。
 
-当前完成 F0：工程配置、共享协议类型、默认常量和 `loadConfig` 入口。配置读取与校验、模型客户端、四工具、AgentLoop、上下文压缩、会话存储和 CLI 尚未实现。
+当前完成 F0 和模块一：工程配置、共享协议、配置入口及 DeepSeek 流式客户端。模块一支持 Flash/Pro、思考开关与 low/high/max、增量事件、取消、单次请求超时和用量统计，关闭自动重试。配置读取与校验、四工具、AgentLoop、上下文压缩、会话存储和 CLI 尚未实现。
 
 ## 环境
 
@@ -36,7 +36,14 @@ npm run check
 
 `npm run check` 执行 Biome 和 `tsc --noEmit`。源码、未来的测试和 Vitest 配置都纳入类型检查。Vitest 仅配置本地模块/集成测试范围，排除 `.live.test.ts` 和 `.e2e.test.ts`；后续测试必须显式选择文件，不接入真实模型。
 
-F0 没有行为测试文件，不运行空 Vitest，也不把“没有测试”记为测试通过。不使用 `npm test` 或 `npm run build`。
+F0 没有行为测试文件；模块一的离线测试通过实际 SDK 与注入的本地 fetch/流响应验证，不使用真实 Key，也不访问收费 API。执行：
+
+```powershell
+node node_modules/vitest/dist/cli.js --run test/model/adapter.test.ts test/model/deepseek-client.test.ts
+npm run check
+```
+
+不使用 `npm test` 或 `npm run build`。`.gitattributes` 将 TypeScript/JSON 工作区换行固定为 LF，避免 Windows 检出后的 CRLF 导致格式检查失败。
 
 ## 配置入口与后续配置设计
 
@@ -49,7 +56,7 @@ F0 没有行为测试文件，不运行空 Vitest，也不把“没有测试”�
 | retryable | false |
 | details | null |
 
-此入口不会返回默认配置冒充加载成功。默认常量位于 `src/config/defaults.ts`，分为 `MODEL_DEFAULTS`、`TOOLS_DEFAULTS`、`RUN_DEFAULTS`、`CONTEXT_DEFAULTS`；状态目录名称为 `.fishcode`。API Key、模型名称和上下文窗口没有默认值。
+此入口不会返回默认配置冒充加载成功。默认常量位于 `src/config/defaults.ts`，分为 `MODEL_DEFAULTS`、`TOOLS_DEFAULTS`、`RUN_DEFAULTS`、`CONTEXT_DEFAULTS`；状态目录名称为 `.fishcode`。模块一默认模型为 deepseek-flash、thinking=enabled、reasoningEffort=high、maxRetries=0；API Key 和上下文窗口没有默认值。退避字段暂不使用。
 
 后续配置按以下四组组织；目前只定义类型和常量：
 
@@ -87,7 +94,7 @@ F0 没有行为测试文件，不运行空 Vitest，也不把“没有测试”�
 - 单次 Run 的结束原因、模型停止原因与命令验证结果分别记录；正常停止不等于任务验证成功。
 - 时钟、事件接收、上下文准备和历史/会话存储仅有接口声明；Run 总时长只在检查点判断。
 
-`ScriptedModel`、`FakeTransport`、`FakeClock`、`InMemoryHistory` 和配置行为测试均未创建，后续归属见 Plan.md 第 5.6 节。`src/model/types.ts` 也留在 M1。
+`ScriptedModel`、`FakeTransport`、`FakeClock`、`InMemoryHistory` 和配置行为测试均未创建，后续归属见 Plan.md 第 5.6 节。模型接口位于 `src/model/types.ts`，消息适配位于 `deepseek-adapter.ts`，流式累积和请求控制位于 `deepseek-client.ts`。
 
 ## 依赖与 SDK 核对记录
 
@@ -124,10 +131,94 @@ F0 没有行为测试文件，不运行空 Vitest，也不把“没有测试”�
 - Git 忽略规则：凭证示例之外的环境文件、状态目录、会话、日志及 node_modules 被忽略，`.env.example` 保留可见。
 - 独立只读审查未发现需修复的问题。临时验收脚本不作为项目行为测试保留；配置行为测试和四个助手仍未创建。
 
+## 模块一验收记录
+
+2026-10-29 在 Windows、Node v24.14.0、npm 11.11.0 上完成离线验收：
+
+- 指定模型测试：2 个文件、64 项通过（适配器 24 项、客户端 40 项），使用实际 SDK 与本地注入响应。
+- `npm run check`：Biome 检查 18 个文件，TypeScript 通过，无错误、警告或提示。
+- 回调收尾取消、未返回的异步观察者、异常终止块仍携带用量等边界先由 4 项回归测试确认失败，再修复并通过完整模块测试。
+- `.fishcode/deepseek-smoke.ts` 由下方示例准备，已单独通过 TypeScript 检查，未执行真实请求；该文件被 Git 忽略，不进入默认测试。
+- loadConfig、配置行为测试和四个通用测试助手保持未实现；未执行真实 DeepSeek 请求、构建或 Git 提交。真实模型可用性与强度效果仍未验收。
+
 ## 运行状态与复用来源
 
 `npm start` 预留为 `node src/cli/main.ts`。CLI 文件在 M6 创建，当前执行该命令会失败，不作为 F0 验收内容。
 
-本阶段只核验依赖安装、静态检查、协议字段及配置入口骨架；未验证真实 DeepSeek、Bash 进程、文件工具、会话恢复或业务任务成功率。
+模块一使用调用方传入的连接配置，通过 OpenAI SDK 发起唯一的 Chat Completions 流式请求。generate 返回完整结果，onEvent 提供 model_delta/model_end；失败抛出 ModelRequestError，partial 仅用于诊断和展示，不含可执行工具调用。finishReason=length 表示截断，不能记为正常完成。
 
-Pi（[earendil-works/pi](https://github.com/earendil-works/pi)）用于架构和行为参考，FishCode 未导入 Pi 运行时，也未复制其源码。复用边界为 OpenAI SDK 通信、TypeBox schema、diff 差异生成和 Node.js 内置 API；F0 尚未实现这些运行逻辑。
+离线验收不能证明真实 DeepSeek 的可用性、模型权限或思考强度效果。真实模型、Bash 进程、文件工具、会话恢复和业务任务成功率仍未验收。
+
+Pi（[earendil-works/pi](https://github.com/earendil-works/pi)）用于架构和行为参考，FishCode 未导入 Pi 运行时，也未复制其源码。模块一复用 OpenAI SDK 的 HTTP/SSE 与 Node.js 取消能力，自主实现 DeepSeek 字段适配、流式累积和结果边界；TypeBox 工具校验与 diff 差异生成仍留待后续模块。
+
+## 添加真实 API 并手动测试
+
+以下步骤由用户显式执行，每次运行只发起一次真实请求并产生相应 API 用量。开发与离线测试过程未执行这些请求。当前 CLI 和 loadConfig 尚未实现，因此直接使用公开客户端进行测试。
+
+1. 在 [DeepSeek 控制台](https://platform.deepseek.com/) 创建 API Key，确认账户可用额度。
+2. 本地已准备被 Git 忽略的 `.fishcode/deepseek-smoke.ts`，可直接使用。若在其他检出中测试，先创建 `.fishcode` 目录并将下列代码保存为同名文件。脚本只读运行时环境变量，不调用 loadConfig；密钥不写入代码。
+
+```typescript
+import { randomUUID } from "node:crypto";
+import { DeepSeekClient } from "../src/model/deepseek-client.ts";
+import { ModelRequestError } from "../src/model/types.ts";
+
+const model = process.env.DEEPSEEK_MODEL ?? "deepseek-flash";
+const thinking = process.env.DEEPSEEK_THINKING ?? "disabled";
+const reasoningEffort = process.env.DEEPSEEK_REASONING_EFFORT ?? "high";
+if (model !== "deepseek-flash" && model !== "deepseek-v4-pro") throw new Error("Invalid model");
+if (thinking !== "enabled" && thinking !== "disabled") throw new Error("Invalid thinking mode");
+if (reasoningEffort !== "low" && reasoningEffort !== "high" && reasoningEffort !== "max") throw new Error("Invalid effort");
+
+const controller = new AbortController();
+const cancel = () => controller.abort();
+process.once("SIGINT", cancel);
+const deltas = { content: 0, reasoningContent: 0 };
+try {
+  const client = new DeepSeekClient({ apiKey: process.env.DEEPSEEK_API_KEY ?? "" });
+  const result = await client.generate({
+    requestId: randomUUID(), model, thinking, reasoningEffort,
+    maxOutputTokens: Number(process.env.DEEPSEEK_MAX_OUTPUT_TOKENS ?? "8192"),
+    messages: [{
+      messageId: randomUUID(), role: "user", content: "计算 37 × 49，最终答案只写数字。",
+      createdAt: new Date().toISOString(),
+    }],
+  }, {
+    signal: controller.signal,
+    onEvent(event) {
+      if (event.type === "model_delta" && event.payload.channel !== "argumentsJson") {
+        deltas[event.payload.channel] += 1;
+        process.stdout.write(`[${event.payload.channel}] ${event.payload.text}\n`);
+      }
+    },
+  });
+  console.log(JSON.stringify({ model, thinking, reasoningEffort, deltas,
+    answer: result.message.content, finishReason: result.finishReason,
+    usage: result.usage, usageIncomplete: result.usageIncomplete }, null, 2));
+} catch (error) {
+  if (error instanceof ModelRequestError) {
+    console.error({ code: error.code, message: error.message, details: error.details,
+      finishReason: error.partial?.finishReason, usage: error.partial?.usage });
+  } else console.error("Manual test failed");
+  process.exitCode = 1;
+} finally {
+  process.off("SIGINT", cancel);
+}
+```
+
+3. 在 PowerShell 中输入密钥并先测试 Flash 非思考模式；输入不会显示，也不把密钥字面量写入命令历史：
+
+```powershell
+Set-Location E:\Code\FishCode
+New-Item -ItemType Directory -Force .fishcode | Out-Null
+$deepSeekKey = Read-Host 'DeepSeek API Key' -AsSecureString
+$env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new('', $deepSeekKey).Password
+$env:DEEPSEEK_MODEL = 'deepseek-flash'
+$env:DEEPSEEK_THINKING = 'disabled'
+$env:DEEPSEEK_REASONING_EFFORT = 'high'
+node .fishcode/deepseek-smoke.ts
+```
+
+4. 确认出现 content 增量、answer 为 1813、finishReason 为 stop，并记录实际 usage。再设置 DEEPSEEK_THINKING=enabled，分别将 DEEPSEEK_REASONING_EFFORT 改为 low/high/max，每种状态独立运行同一命令。最后将 DEEPSEEK_MODEL 改为 deepseek-v4-pro，分别验证关闭思考和三档强度。短响应可能只有一个增量，不要求固定片段数量。
+5. 开启思考时核查 reasoningContent 增量；按 Ctrl+C 验证主动取消。若 finishReason=length，说明预算耗尽，需显式提高 DEEPSEEK_MAX_OUTPUT_TOKENS 后重新运行；该上限包含思考与正文。401 核对 Key，402 核对额度，429 稍后手动重试；客户端不会自动重发。
+6. 结束后执行 `Remove-Item Env:DEEPSEEK_API_KEY` 清除当前终端变量。记录所测模型、模式、强度、结束原因和实际用量；未运行的组合列为未验收。

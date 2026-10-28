@@ -1,4 +1,10 @@
-export type ModelFinishReason = "stop" | "tool_calls" | "length" | "content_filter" | "insufficient_system_resource";
+export type ModelFinishReason =
+	| "stop"
+	| "tool_calls"
+	| "length"
+	| "content_filter"
+	| "insufficient_system_resource"
+	| "aborted";
 
 export interface ToolCall {
 	readonly toolCallId: string;

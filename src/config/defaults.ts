@@ -1,9 +1,13 @@
 import type { RunLimits } from "../shared/runs.ts";
 
+export type DeepSeekModel = "deepseek-flash" | "deepseek-v4-pro";
+export type ThinkingMode = "enabled" | "disabled";
+export type ReasoningEffort = "low" | "high" | "max";
+
 export interface ModelConfig {
 	readonly apiKey: string;
 	readonly baseURL: string;
-	readonly model: string;
+	readonly model: DeepSeekModel;
 	readonly contextWindow: number;
 	readonly maxOutputTokens: number;
 	readonly requestTimeoutMs: number;
@@ -11,8 +15,8 @@ export interface ModelConfig {
 	readonly retryBaseDelayMs: number;
 	readonly retryMaxDelayMs: number;
 	readonly retryJitterMaxMs: number;
-	readonly thinking: "enabled" | "disabled";
-	readonly reasoningEffort: "high";
+	readonly thinking: ThinkingMode;
+	readonly reasoningEffort: ReasoningEffort;
 }
 
 export interface ToolsConfig {
@@ -43,18 +47,19 @@ export type ConfigEnvironment = Readonly<Record<string, string | undefined>>;
 // Directory name only; no home resolution or filesystem access happens in F0.
 export const DEFAULT_STATE_DIRECTORY_NAME = ".fishcode";
 
-// Missing API key, model and context window deliberately have no default values.
+// API key and context window deliberately have no default values.
 export const MODEL_DEFAULTS = {
 	baseURL: "https://api.deepseek.com",
+	model: "deepseek-flash",
 	maxOutputTokens: 8192,
 	requestTimeoutMs: 120000,
-	maxRetries: 2,
+	maxRetries: 0,
 	retryBaseDelayMs: 1000,
 	retryMaxDelayMs: 10000,
 	retryJitterMaxMs: 250,
 	thinking: "enabled",
 	reasoningEffort: "high",
-} as const satisfies Omit<ModelConfig, "apiKey" | "model" | "contextWindow">;
+} as const satisfies Omit<ModelConfig, "apiKey" | "contextWindow">;
 
 export const TOOLS_DEFAULTS = {
 	maxConcurrency: 4,
