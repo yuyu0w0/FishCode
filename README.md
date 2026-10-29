@@ -94,7 +94,7 @@ npm run check
 - 单次 Run 的结束原因、模型停止原因与命令验证结果分别记录；正常停止不等于任务验证成功。
 - 时钟、事件接收、上下文准备和历史/会话存储仅有接口声明；Run 总时长只在检查点判断。
 
-`ScriptedModel`、`FakeTransport`、`FakeClock`、`InMemoryHistory` 和配置行为测试均未创建，后续归属见 Plan.md 第 5.6 节。模型接口位于 `src/model/types.ts`，消息适配位于 `deepseek-adapter.ts`，流式累积和请求控制位于 `deepseek-client.ts`。
+`ScriptedModel`、`FakeTransport`、`FakeClock`、`InMemoryHistory` 和配置行为测试均未创建，后续归属见 Plan.md 第 5.5 节。模型接口位于 `src/model/types.ts`，消息适配位于 `deepseek-adapter.ts`，流式累积和请求控制位于 `deepseek-client.ts`。
 
 ## 依赖与 SDK 核对记录
 

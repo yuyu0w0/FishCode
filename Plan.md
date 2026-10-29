@@ -2,8 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: 实施时使用 superpowers:executing-plans 按任务顺序推进；用户明确选择子代理执行时，再使用 superpowers:subagent-driven-development。步骤使用 - [ ] 跟踪。未经用户要求，不提交 Git。
 >
-> 文档日期：2026-10-29（Asia/Shanghai）。项目根目录：E:/Code/FishCode。
-> F0 已于 2026-10-28 完成开发与阶段验收，模块一已于 2026-10-29 完成离线实现与验收；证据见第 5.5 节、第 6.3 节和 README.md。真实 DeepSeek 请求尚未执行，其余未勾选任务仍待实现或验证。
+> 项目根目录：E:/Code/FishCode。本文件只记录设计规格与待完成计划；各阶段完成情况、验收证据和执行记录统一见 [Progress.md](Progress.md)。
 
 **Goal:** 参考 Pi，自主实现一个可以在真实仓库中读取代码、执行 Bash、编辑与写入文件的单 Agent Coding Agent，深入掌握 Agent loop、工具调度与上下文管理。
 
@@ -11,7 +10,7 @@
 
 **Tech Stack:** Node.js、TypeScript、npm、openai 兼容 SDK、TypeBox、Node.js 文件和进程 API、diff、Vitest、Biome、JSONL。首版无需 Web 服务、数据库或独立模型网关。
 
-**Spec:** 本文件第 1—5 节包含独立可读的设计规格，第 6—13 节是任务与验收计划；实施不应依赖未记录的聊天背景。
+**Spec:** 第 1—5 节为独立可读的设计规格，第 6—12 节为任务与验收计划；实施不应依赖未记录的聊天背景。
 
 ## 1. 目标、已确认决策与范围
 
@@ -19,10 +18,10 @@
 
 | 模块 | 已确定的实现目标 |
 |---|---|
-| 一：模型客户端 | 单一 DeepSeek Chat Completions 接入，支持 Flash/Pro、思考开关与强度、流式、取消和请求超时；初版关闭自动重试 |
+| 一：模型客户端 | 单一 DeepSeek Chat Completions 接入，支持 Flash/Pro、思考开关与强度、流式、取消、首字超时与流空闲超时；初版关闭自动重试 |
 | 二：工具运行时 | Map 注册表、统一调用管线、支持并发上限的批量执行器；TypeBox 校验参数 |
 | 三：内置工具 | 仅暴露 read、bash、edit、write；目录查看、文件查找、内容搜索通过 bash 完成 |
-| 四：AgentLoop | 单 Agent 多轮循环、消息完整性、检查点限制、主动取消、steer、统一事件与最终结果 |
+| 四：AgentLoop | 系统提示词、单 Agent 多轮循环、消息完整性、检查点限制、主动取消、steer、统一事件与最终结果 |
 
 ### 1.2 根据讨论纳入的设计
 
@@ -40,7 +39,7 @@
 - 自动重放恢复前结果不明的修改操作、自动提交或推送 Git。
 - 长驻开发服务的后台进程管理和浏览器交互工具；以后作为明确扩展实施。
 
-## 2. Global Constraints
+## 2. 全局约束
 
 - 项目代码只写入 FishCode；不修改 Pi 等参考仓库。
 - Node.js 最低版本为 22.19.0，ESM，顶层 import，TypeScript strict。
@@ -49,7 +48,7 @@
 - 运行时只注册 read、bash、edit、write 四个模型可见工具。
 - 同一会话只允许一个活动 Run。空闲输入启动 Run，运行中的普通输入加入 steer。
 - 不实现 follow_up。steer 在安全检查点应用，不启动第二个并行 Run。
-- 不创建 Run 到期中止计时器。客户端请求超时、Bash 工具超时和用户主动取消仍有效。
+- 不创建 Run 到期中止计时器。模型客户端的首字超时与流空闲超时、Bash 工具超时和用户主动取消仍有效。
 - 初版关闭模型自动重试，每次 generate 最多发起一次请求；后续若增加重试，只能重试当前请求，绝不自动重放整个循环或已执行的工具。
 - 原始历史与实际发送给模型的上下文分开；压缩不删除原始记录。
 - 模型正常停止、命令退出成功和业务任务完成分别记录。
@@ -74,27 +73,26 @@
 | 检查 | Biome + tsc --noEmit | 格式、静态检查、类型检查 |
 | 命令环境 | Bash | Linux/WSL，或 Windows 上显式配置的 Git Bash |
 
-精确版本最初参考已读取的 Pi package.json：openai 7.19.0、typebox 1.3.27、diff 8.0.4、vitest 4.1.12、typescript 7.0.2、@types/node 22.19.19、@biomejs/biome 2.3.5。F0 已于 2026-10-28 核对 npm 发布元数据与 Node 要求，以禁用生命周期脚本的方式安装上述全部版本并生成锁文件，未替换候选值；SDK 实际类型核对记录见 README.md。任何后续替换必须更新本表和锁文件。
+精确版本：openai 7.19.0、typebox 1.3.27、diff 8.0.4、vitest 4.1.12、typescript 7.0.2、@types/node 22.19.19、@biomejs/biome 2.3.5。任何替换必须同步更新本表和锁文件，并在 Progress.md 记录核对结果。
 
-SDK 的 DeepSeek 扩展字段不能靠猜测：安装后检查实际声明，适配器显式保留 reasoning_content。不要为迁就类型而删除思考模式或工具功能。
+SDK 的 DeepSeek 扩展字段不能靠猜测：以安装后的实际声明为准，适配器显式保留 reasoning_content。不要为迁就类型而删除思考模式或工具功能。
 
-### 3.1 建议默认配置
+### 3.1 默认配置
 
-以下数值是本计划的建议默认值，不是用户确认的性能指标，也不是 Pi 或 DeepSeek 的固定限制。
-
-2026-10-29 的模块一已将模型默认值设为 Flash、reasoningEffort 扩展为 low/high/max、自动重试设为 0，并同步调整现有配置类型和常量。loadConfig 仍不读取或校验配置；F0 的验收记录仅描述其完成时的实际状态。
+以下数值中，标注“官方”的取自 DeepSeek Chat Completions 文档（2026-10-29 核对）；其余为本计划建议值，不是用户确认的性能指标，也不是 Pi 或 DeepSeek 的固定限制。
 
 | 配置 | 默认值或要求 |
 |---|---|
 | DeepSeek baseURL | https://api.deepseek.com |
-| model | 默认 deepseek-flash；可选 deepseek-flash、deepseek-v4-pro |
-| contextWindow | 必填配置，核对所选模型的实际能力；不硬编码旧窗口大小 |
-| maxOutputTokens | 8192；须满足当前模型限制 |
-| requestTimeoutMs | 120000；客户端单次尝试超时，可配置 |
+| model | 默认 deepseek-flash；可选 deepseek-flash、deepseek-v4-pro（官方名称） |
+| contextWindow | 必填配置，核对所选模型的实际能力；不硬编码窗口大小 |
+| maxOutputTokens | 默认不配置，按官方默认值随模式取值：thinking=disabled 为 8192；enabled 且 low/high 为 65536；enabled 且 max 为 131072。显式配置时覆盖全部模式，取值须为 1—393216（官方上限）的整数，并满足 contextWindow 预算 |
+| firstChunkTimeoutMs | 120000；首字超时，从发起请求到收到第一个流式分片的最长等待 |
+| streamIdleTimeoutMs | 60000；流空闲超时，相邻两个流式分片之间的最长间隔 |
 | maxRetries | 0；SDK 与客户端均不自动重试 |
-| retryBaseDelayMs / retryMaxDelayMs | F0 保留的 1000 / 10000；初版不使用退避字段或抖动，有限重试留待后续增强 |
+| retryBaseDelayMs / retryMaxDelayMs | 1000 / 10000；初版不使用退避字段或抖动，有限重试留待后续增强 |
 | thinking | 默认 enabled；可选 enabled、disabled |
-| reasoningEffort | 默认 high；可选 low、high、max；关闭思考时不发送 |
+| reasoningEffort | 默认 high；可选 low、high、max；关闭思考时不发送。官方另有 none（等价关闭思考），本项目统一用 thinking=disabled 表达，不发送 none |
 | maxConcurrency | 4 |
 | read 默认行数 / 输出字节上限 | 200 / 32768；实际值可配置 |
 | bash 默认超时 / 最大允许超时 | 120000 / 600000 ms |
@@ -105,17 +103,20 @@ SDK 的 DeepSeek 扩展字段不能靠猜测：安装后检查实际声明，适
 | maxSummaryCallsPerPrepare | 4；一次上下文准备最多发起四次逻辑摘要调用 |
 | 状态目录 | 用户目录下 .fishcode，可由 FISHCODE_HOME 覆盖 |
 
+不设置覆盖整个流的总请求超时：长推理只要持续产生分片就不会被客户端中止；两个超时都必须真正中止传输。思考模式下输出预留较大，主请求输入预算按本次请求实际使用的 maxOutputTokens 计算（见 M5-T）。
+
 环境变量优先于用户配置。API Key 仅通过环境变量或启动时显式加载的 .env 提供；禁止写入会话、日志和示例文件。摘要调用使用同一 DeepSeek 模型、无工具声明、显式关闭思考；属于独立请求用途，不是模型路由。
 
 用户配置文件为 <FISHCODE_HOME>/settings.json。配置分为 model、tools、run、context 四组；环境变量至少映射 DEEPSEEK_API_KEY、DEEPSEEK_BASE_URL、DEEPSEEK_MODEL、DEEPSEEK_CONTEXT_WINDOW、DEEPSEEK_MAX_OUTPUT_TOKENS、FISHCODE_HOME、FISHCODE_BASH_PATH。配置示例必须与 load-config.ts 的实际字段一致。
 
 ## 4. 整体代码框架
 
-下列为完整首版蓝图，包含 F0 已创建文件与后续计划文件；当前完成范围以第 5 节和 README.md 为准。测试夹具优先在测试中写入临时目录；稳定文本夹具可保留在 test/fixtures。
+下列为完整首版蓝图；已完成范围见 Progress.md。测试夹具优先在测试中写入临时目录；稳定文本夹具可保留在 test/fixtures。
 
 ~~~text
 FishCode/
 ├─ Plan.md
+├─ Progress.md
 ├─ README.md
 ├─ package.json
 ├─ package-lock.json
@@ -158,6 +159,7 @@ FishCode/
 │  │  ├─ write.ts
 │  │  └─ index.ts
 │  ├─ agent/
+│  │  ├─ system-prompt.ts     # 系统提示词组装
 │  │  ├─ agent-loop.ts
 │  │  ├─ run-control.ts
 │  │  ├─ steer-inbox.ts
@@ -198,6 +200,7 @@ FishCode/
    │  ├─ edit.test.ts
    │  └─ write.test.ts
    ├─ agent/
+   │  ├─ system-prompt.test.ts
    │  ├─ agent-loop.test.ts
    │  ├─ run-control.test.ts
    │  ├─ steer-inbox.test.ts
@@ -224,7 +227,7 @@ FishCode/
 共享协议与配置
   → 模块一模型客户端、模块二工具运行时
   → 模块三四个工具
-  → 模块四 AgentLoop（先使用原样返回上下文的适配器）
+  → 模块四系统提示词与 AgentLoop（先使用原样返回上下文的适配器）
   → 模块五上下文管理
   → 模块六会话与 CLI
   → 确定性端到端验收
@@ -232,38 +235,29 @@ FishCode/
 
 模块只依赖自有接口，不通过动态 import 绕过循环依赖。模块四可用内存 HistoryStore 测试，模块六之后替换为 JSONL 实现。
 
-## Review Focus
+### 4.2 审查重点
 
-1. 流式参数跨片段、中文字符、混合文本/思考、多工具交错和重复调用 ID：M1-2、M1-4、M1-5 验证完整聚合或拒绝执行。
-2. 取消发生在请求建立、流式读取、并发队列或实际写入中：M1-5、M2-B、M3-E/W、M4-C 验证停止派发、等待清理并记录真实副作用。
+1. 流式参数跨片段、中文字符、混合文本/思考、多工具交错和重复调用 ID：M1 验证完整聚合或拒绝执行。
+2. 取消或超时发生在请求建立、等待首字、流式读取、并发队列或实际写入中：M1-R2、M2-B、M3-E/W、M4-C 验证停止派发、等待清理并记录真实副作用。
 3. Windows 路径、符号链接、CRLF/BOM 和不唯一原文：M3-F、M3-E 验证范围检查及无误替换。
 4. steer 恰好在最终响应、收尾持久化或摘要生成期间到达，且摘要材料自身超过窗口：M4-S、M5-C/I 验证输入接收边界、分段预算与消息完整性。
 5. JSONL 尾部半行、版本不兼容和未完成修改的恢复：M6-J、M6-R 验证可诊断恢复与禁止自动重放。
 
-## 5. F0：项目基础、配置与共享协议
+## 5. 共享协议与配置约定
 
-**阶段目标：** 建立可检查的 TypeScript ESM 项目、配置入口及统一共享协议。本阶段只完成基础与声明，不实现配置读取、配置校验、模型客户端、工具执行或 AgentLoop。
+### 5.1 文件归属
 
-**范围确认（2026-10-28）：** 使用下表固定字段名；只创建 loadConfig 入口；不创建或实现 ScriptedModel、FakeTransport、FakeClock、InMemoryHistory；最后执行本阶段验收。F0 实现步骤已按验收证据勾选，后续接续事项仍未实现。
-
-### 5.1 文件与交付边界
-
-| 文件 | 本阶段交付 |
+| 文件 | 内容 |
 |---|---|
-| package.json、package-lock.json | 单 package ESM、精确依赖版本、锁文件、启动及检查命令 |
-| tsconfig.json、biome.json、vitest.config.ts | 类型、静态检查、格式与离线测试范围配置 |
-| .gitignore、.env.example、README.md | 忽略规则、无有效凭证的变量示例、环境与当前范围说明 |
 | src/shared/messages.ts | Message、ToolCall、TokenUsage |
 | src/shared/tools.ts | ToolDefinition、PreparedToolCall、ToolExecutionContext、ToolResult |
-| src/shared/runs.ts | RunLimits、RunState、RunResult、SteerMessage、SteerReceipt；可注入时钟接口声明 |
-| src/shared/events.ts | AgentEvent 判别联合、EventSink 接口声明 |
-| src/shared/context.ts | HistorySnapshot、ContextCheckpoint、ContextResult；ContextManager 接口声明 |
-| src/shared/sessions.ts | SessionMetadata、SessionEntry；HistoryStore、SessionStore 接口声明 |
-| src/shared/errors.ts | AppError 及错误分类、停止原因类型声明 |
-| src/config/defaults.ts | 第 3.1 节已给定的默认常量及配置类型；不提供合并或校验逻辑 |
-| src/config/load-config.ts | loadConfig 的唯一导出入口与明确的未实现行为 |
-
-第 4 节目录树仍表示完整首版蓝图，不表示所有文件都属于 F0。test/config/load-config.test.ts、原规划的四个测试助手及 src/model/types.ts 在 F0 均未创建；后续按第 5.6 节承接，模块一改用测试内 fetch 注入和测试时钟，不创建通用助手。F0 不为尚未实现的行为创建占位测试或空助手文件。
+| src/shared/runs.ts | RunLimits、RunState、RunResult、SteerMessage、SteerReceipt；可注入时钟接口 |
+| src/shared/events.ts | AgentEvent 判别联合、EventSink 接口 |
+| src/shared/context.ts | HistorySnapshot、ContextCheckpoint、ContextResult；ContextManager 接口 |
+| src/shared/sessions.ts | SessionMetadata、SessionEntry；HistoryStore、SessionStore 接口 |
+| src/shared/errors.ts | AppError、ErrorCode、StopReason |
+| src/config/defaults.ts | 第 3.1 节默认常量及配置类型 |
+| src/config/load-config.ts | loadConfig 唯一入口 |
 
 ### 5.2 固定共享协议
 
@@ -312,97 +306,75 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 
 **协议语义约束：**
 
-- argumentsJson 是模型返回的原始 JSON 字符串；arguments 是后续调用管线解析并校验后的参数，不能混用。
+- argumentsJson 是模型返回的原始字符串，可能为空或不是合法 JSON；arguments 是模块二调用管线解析并校验后的参数，不能混用。JSON 解析与 Schema 校验只在模块二进行。
 - reasoningContent 属于保留消息的一部分；对接 DeepSeek 时由适配器映射 reasoning_content。
 - 用量未知不能填零；cacheHitTokens、cacheMissTokens 是输入用量细分，汇总时不重复相加。
 - ToolResult.status 与 sideEffectStatus 分别表达执行结果和真实副作用；失败或取消不等于没有修改。
 - RunResult.stopReason、modelFinishReason 和命令结果分别记录；model_stop 不表示业务验证通过。
 - ToolDefinition.execute 与 ToolExecutionContext.signal 只用于内存运行时，不进入模型声明或会话序列化。
-- seq 由后续事件发布入口统一分配；F0 只声明字段，不实现发布或计数逻辑。
-- EventSink 只声明事件接收方法；时钟接口只声明单调时间、日志时间和可取消等待能力；ContextManager、HistoryStore、SessionStore 只声明准备上下文、读取/追加历史和提交检查点等边界，不实现类或存储。
+- seq 由事件发布入口统一分配。
 - 共享类型不依赖 SDK 响应类型；扩展数据使用 unknown 或可序列化 JSON 类型，不使用 any。运行时边界校验留在对应模块实现。
 
-### 5.3 配置入口约定
+### 5.3 错误映射表
 
-- 唯一入口为 loadConfig(env, configPath?)，异步返回类型为 Promise<ResolvedConfig>。env 是显式传入的环境变量映射，configPath 是可选配置路径。
+ErrorCode 在现有 config_not_implemented、config_error、protocol_error、transport_error、tool_error、context_error、persistence_error、cancelled、timeout、internal_error 基础上新增 output_truncated、content_filtered、provider_overloaded（由 M1-R4 实施）。retryable 只表示“原样重发同一请求可能成功”，供后续重试与 CLI 提示使用；初版任何错误都不自动重试。
+
+**模型请求（模块一产生，模块四映射 StopReason）：**
+
+| 来源 | 条件 | ErrorCode | retryable | details | StopReason |
+|---|---|---|---|---|---|
+| finish_reason | stop，协议完整 | — | — | — | 无待应用 steer 时 model_stop |
+| finish_reason | tool_calls，调用结构完整 | — | — | — | 继续执行工具 |
+| finish_reason | length | output_truncated | false | finishReason | output_truncated |
+| finish_reason | content_filter | content_filtered | false | finishReason | model_error |
+| finish_reason | insufficient_system_resource | provider_overloaded | true | finishReason | model_error |
+| finish_reason | aborted（服务端中止） | transport_error | true | finishReason | model_error |
+| 流 | 正常关闭但缺少 finish_reason | transport_error | true | finishReason=null | model_error |
+| 流 | 未知 finish_reason、未知结构、非法用量、终止分片后仍有内容 | protocol_error | false | null | protocol_error |
+| 工具调用结构 | 重复 toolCallId、缺少 ID/名称、index 不连续、stop 却带调用、tool_calls 却无调用 | protocol_error | false | null | protocol_error |
+| HTTP | 400、422 | protocol_error | false | httpStatus | protocol_error |
+| HTTP | 401、402 | config_error | false | httpStatus | model_error |
+| HTTP | 429 | transport_error | true | httpStatus | model_error |
+| HTTP | 500 | transport_error | true | httpStatus | model_error |
+| HTTP | 503 | provider_overloaded | true | httpStatus | model_error |
+| 网络 | 连接失败、流读取中断 | transport_error | true | httpStatus=null | model_error |
+| 超时 | 首字超时 | timeout | true | timeoutKind=first_chunk | model_error |
+| 超时 | 流空闲超时 | timeout | true | timeoutKind=stream_idle | model_error |
+| 用户 | 主动取消 | cancelled | false | null | cancelled |
+| 本地 | 请求参数非法（模型名、强度、maxOutputTokens 等） | config_error | false | 字段名 | model_error |
+| 本地 | 事件观察者异常 | internal_error | false | null | internal_error |
+
+工具参数非法 JSON 或 Schema 不符不属于模型请求错误：模块一原样返回 ToolCall，模块二生成工具错误结果，Run 继续。
+
+**模块二至六：**
+
+| 来源 | 条件 | ErrorCode | 结果 | StopReason |
+|---|---|---|---|---|
+| 调用管线 | 未知工具、非法 JSON、Schema 不符、beforeToolCall 拒绝 | tool_error | ToolResult status=error、sideEffectStatus=none，执行次数 0，Run 继续 | — |
+| 工具执行 | 普通失败（如 bash 退出码非零） | tool_error | ToolResult status=error，保留证据，Run 继续 | — |
+| 工具执行 | 取消或超时后副作用不明 | tool_error | ToolResult status=unknown、sideEffectStatus=unknown | tool_effect_unknown |
+| 运行限制 | 超过 maxTurns / maxToolCalls / maxDurationMs | — | 未执行调用补齐 not_started 结果 | max_turns / max_tool_calls / max_duration |
+| 上下文 | 必要内容超预算、摘要无法覆盖目标前缀 | context_error | 保留原 checkpoint | context_error |
+| 上下文 | 摘要请求失败（任一上表模型错误） | 原错误码 | compaction_end.error 记录，保留原 checkpoint；仍超预算时 | context_error |
+| 会话 | 关键历史写入失败 | persistence_error | 停止后续副作用 | persistence_error |
+| 配置 | 配置读取或校验失败 | config_error | 不启动 Run | — （CLI 退出码 2） |
+| 其他 | 未预期异常 | internal_error | — | internal_error |
+
+首次停止原因保持稳定，不被后续清理错误覆盖。
+
+### 5.4 配置入口约定
+
+- 唯一入口为 loadConfig(env, configPath?)，异步返回 Promise<ResolvedConfig>。env 是显式传入的环境变量映射，configPath 是可选配置路径。
 - ResolvedConfig 按第 3.1 节分为 model、tools、run、context 四组。defaults.ts 只声明类型和已知默认常量，不伪造 API Key、模型名或 contextWindow。
-- 入口可正常导入，导入时不读取文件、不访问网络、不读取或打印凭证、不创建状态目录。
-- 调用时明确拒绝，错误使用 AppError 字段，code 固定为 config_not_implemented、message 固定为“配置读取与校验尚未实现”、retryable 为 false、details 为 null。不能返回未经校验的默认配置冒充加载成功。
-- settings.json、.env 加载、环境变量映射与覆盖、路径解析、数值/版本/凭证/上下文预算校验，全部留待后续配置任务实现；本阶段不创建这些行为的测试。
+- 入口导入时不读取文件、不访问网络、不读取或打印凭证、不创建状态目录。
+- 读取与校验实现前，调用明确拒绝：code 为 config_not_implemented，message 为“配置读取与校验尚未实现”，retryable 为 false，details 为 null。不能返回未经校验的默认配置冒充加载成功。
+- settings.json、.env 加载、环境变量映射与覆盖、路径解析、数值/版本/凭证/上下文预算校验，在第 5.5 节的配置任务中实现。
 
-### 5.4 具体执行步骤
-
-按 F0-1 至 F0-8 顺序执行；每步完成后记录证据，最后统一验收。第 13.3 节的失败测试流程适用于后续行为实现；本阶段的类型声明和入口骨架不强行增加行为测试。
-
-**F0-1：建立项目清单与忽略规则**
-
-- [x] 检查 Node.js 与 npm 版本，确认 Node.js >=22.19.0；记录当前文件及 Git 状态，保留已有内容。
-- [x] 建立 package.json，设置 type=module、engines.node>=22.19.0；启动命令指向 node src/cli/main.ts，不创建空 CLI。README 明确 CLI 在 M6 前不可运行。
-- [x] 建立 .gitignore，排除 node_modules、.env 及其他含凭证的环境文件、会话和日志；保留 .env.example。
-
-**F0-2：核对并安装依赖**
-
-- [x] 以第 3 节候选版本为起点，核对发布可用性、Node.js 兼容性及实际导出类型；运行时依赖为 openai、typebox、diff，开发依赖为 typescript、@types/node、vitest、@biomejs/biome。
-- [x] 使用精确版本和 npm install --ignore-scripts 安装并生成 package-lock.json；不执行依赖生命周期脚本。
-- [x] 阅读安装后的 SDK 声明，记录流式响应、取消、超时、重试及传输注入点；只核对类型，不实现适配器或请求逻辑。版本替换同步更新第 3 节及锁文件。
-
-**F0-3：先配置检查工具**
-
-- [x] 建立 tsconfig.json，开启 strict、NodeNext、noEmit、allowImportingTsExtensions、erasableSyntaxOnly；包含 src、test 和 vitest.config.ts。
-- [x] 建立 biome.json，配置格式与静态检查；提供 npm run check，执行 Biome 检查和 tsc --noEmit，失败时返回非零退出码。
-- [x] 建立 vitest.config.ts，范围限定为本地 test 下的模块测试，不自动访问真实 DeepSeek、不加载真实凭证；当前没有测试文件时明确记录，不把空测试运行当作通过。
-
-**F0-4：创建共享协议声明**
-
-- [x] 按第 5.1 节的文件归属和第 5.2 节的字段表定义共享类型，使用顶层 import、显式 .ts 路径和可擦除 TypeScript 语法。
-- [x] 定义 Message 与 AgentEvent 的判别联合，以及嵌套的 ToolCall、TokenUsage、ToolResult、RunResult 等引用；已确定字段名不得另起别名。
-- [x] 声明 EventSink、时钟、ContextManager、HistoryStore、SessionStore 接口，检查依赖方向；不创建执行器、事件发布器、时钟实现或存储实现。
-
-**F0-5：仅创建配置入口**
-
-- [x] 在 defaults.ts 声明配置类型并整理第 3.1 节已知默认常量，不添加配置读取、合并或校验函数。
-- [x] 在 load-config.ts 创建第 5.3 节约定的 loadConfig 入口，保证导入无副作用，调用明确报告 config_not_implemented。
-- [x] 不创建 test/config/load-config.test.ts；配置优先级、非法输入、缺失必填项和窗口预算测试随配置行为一起实现。
-
-**F0-6：明确测试辅助实现的后续归属**
-
-- [x] 本阶段不创建或实现 test/helpers/scripted-model.ts、fake-transport.ts、fake-clock.ts、in-memory-history.ts，也不引入 Pi 运行时替代它们。
-- [x] 按第 5.6 节记录后续创建时点；不因本阶段缺少这些助手而增加模拟模型、传输或历史实现。
-
-**F0-7：完善示例与文档**
-
-- [x] .env.example 列出第 3.1 节规定的七个环境变量，使用占位值，不包含有效凭证，并说明当前 loadConfig 尚未读取它们。
-- [x] README 写明 Node.js、Git Bash/WSL 条件、精确依赖安装与检查命令、默认配置设计、未来运行方式和复用来源；不自动安装 Bash。
-- [x] README 分别标明已完成的基础/协议、尚未实现的配置行为、四个测试助手和后续模块，避免将计划示例描述成可运行功能。
-
-**F0-8：最后执行阶段验收**
-
-- [x] 在 FishCode 根目录运行 npm ls --depth=0，确认安装结果与精确版本记录一致；缺失或安装失败必须列为未验收。
-- [x] 运行 npm run check，查看完整输出，修复全部错误、警告和提示；退出码必须为 0。
-- [x] 对照第 5.2 节逐项检查协议与事件字段、嵌套引用及依赖方向，确认没有重复定义、any、动态 import 或 Pi 运行时依赖。
-- [x] 检查 loadConfig 的导出、返回类型、无导入副作用和明确未实现行为；只确认入口骨架，不报告配置加载或校验通过。
-- [x] 检查 .gitignore 与 .env.example，确认凭证、会话、日志和 node_modules 不进入版本控制；不为验证忽略规则创建真实凭证。
-- [x] 运行 git diff --check 并检查 git status --short，确认本阶段修改范围符合第 5.1 节，四个测试助手和配置行为测试未创建。
-- [x] 记录已验收项、失败/未验收项和后续项；证据齐备才勾选步骤。不运行 npm run build、npm test、无测试文件的 Vitest 或真实 API 请求，不提交 Git。
-
-### 5.5 阶段完成标准
-
-- 工程依赖实际安装并固定版本，锁文件存在；npm run check 通过且无错误、警告和提示。
-- 共享协议与事件 payload 使用第 5.2 节固定字段名，类型引用一致，后续模块可从唯一声明位置导入。
-- loadConfig 入口已建立，调用明确报告尚未实现；默认常量存在不等于配置读取、校验已完成。
-- 忽略规则和无有效凭证的示例文件齐备，README 对当前能力与后续任务的说明一致。
-- F0 未创建四个测试助手、配置行为及其测试；后续按第 5.6 节按需承接。本阶段没有行为测试时如实记录，不计作测试通过。
-
-**验收记录（2026-10-28）：** Windows、Node v24.14.0、npm 11.11.0；七个精确版本直接依赖实际安装，npm ls --depth=0 和 npm run check 均退出 0，Biome 检查 13 个文件，TypeScript 无错误、警告或提示。临时编译验收核对 19 组协议及 14 类事件 payload 的全部字段；Node 入口验收确认声明可导入、默认值一致、loadConfig 不读取传入环境变量并明确拒绝，不创建配置文件。忽略规则、未创建文件范围及独立只读审查均已核对；git diff --check 通过，无 Git 提交。临时脚本不纳入项目测试；行为测试尚未创建，真实模型与后续模块未验收。
-
-**已执行验证命令：** npm ls --depth=0；npm run check；临时入口/字段类型验收；git check-ignore；git diff --check；git status --short。Node 22 与其他操作系统未实际验收。
-
-### 5.6 后续接续事项（不属于 F0 验收）
+### 5.5 后续接续事项
 
 | 后续任务 | 承接内容与时点 |
 |---|---|
-| 配置读取与校验 | 后续单独实现 defaults.ts/load-config.ts 的读取、合并和校验行为，并先写 test/config/load-config.test.ts；在依赖真实配置的客户端装配与 M6 启动验收前完成。测试覆盖优先级、默认值、文件错误、版本、凭证及主请求/摘要预算 |
-| M1-1 至 M1-6 | 创建三个模型文件和两个指定测试文件；显式注入配置和 fetch，使用测试时钟，不依赖 loadConfig，也不创建 FakeTransport、FakeClock 等通用助手 |
+| 配置读取与校验 | 实现 defaults.ts/load-config.ts 的读取、合并和校验行为，并先写 test/config/load-config.test.ts；在依赖真实配置的客户端装配与 M6 启动验收前完成。测试覆盖优先级、默认值、文件错误、版本、凭证、按模式取值的 maxOutputTokens 及主请求/摘要预算 |
 | M4-C | 在运行限制测试需要时创建 test/helpers/fake-clock.ts，提供可注入单调时间；模块一的超时测试使用测试框架时钟 |
 | M4-L | 创建 ScriptedModel 和 InMemoryHistory，再开展多轮循环测试；后续模块复用，不导入 Pi 运行时 |
 
@@ -410,15 +382,17 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 
 ### 6.1 目标
 
-仅通过已安装的 OpenAI TypeScript SDK 接入 DeepSeek Chat Completions，保留三个文件的框架。以下 25 项实施步骤已于 2026-10-29 完成离线验收，真实 API 验收仍由用户显式执行。
+仅通过已安装的 OpenAI TypeScript SDK 接入 DeepSeek Chat Completions，保持三个文件的框架。
 
-- 模型可选 Flash（deepseek-flash）和 Pro（deepseek-v4-pro），建议默认 Flash。
+- 模型可选 Flash（deepseek-flash）和 Pro（deepseek-v4-pro），默认 Flash。
 - thinking 可选 enabled、disabled，默认 enabled；reasoningEffort 可选 low、high、max，默认 high，关闭思考时不发送强度。
+- maxOutputTokens 未配置时按官方默认值随思考模式取值（第 3.1 节）。
 - 固定使用流式请求，向调用方提供正文、思考增量以及最终完整结果，便于后续前端展示和 AgentLoop 使用。
-- 保留工具调用协议、主动取消、单次请求超时、结束原因和用量统计；初版关闭 SDK 与客户端自动重试。
-- 配置由调用方显式传入，loadConfig 的读取与校验继续留待后续实现；不引入多厂商兼容层、独立非流式分支或通用事件流框架。
+- 保留工具调用协议、主动取消、首字超时、流空闲超时、结束原因和用量统计；初版关闭 SDK 与客户端自动重试。
+- 只校验工具调用结构，不解析参数 JSON；错误按第 5.3 节分类。
+- 配置由调用方显式传入；不引入多厂商兼容层、独立非流式分支或通用事件流框架。
 
-| 创建文件 | 职责 |
+| 文件 | 职责 |
 |---|---|
 | src/model/types.ts | ModelClient、ModelRequest、ModelResponse、模型与思考选项、增量回调类型 |
 | src/model/deepseek-adapter.ts | 自有消息、工具声明及 DeepSeek 扩展字段转换 |
@@ -426,70 +400,59 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 
 流式累积保留在客户端内部，不创建 stream-accumulator.ts 或 retry-policy.ts。既有 model_retry 事件字段作为后续增强预留，初版不发布该事件。
 
-### 6.2 具体步骤
+### 6.2 修订任务
 
-**M1-1：固定接口与配置取值**
+模块一首版已完成（见 Progress.md）。以下修订按 2026-10-29 文档核对与评审结论实施；每项先写失败测试再实现。
 
-- [x] 在 types.ts 定义 ModelClient.generate；请求使用自有 ModelRequest，返回 Promise<ModelResponse>，调用选项包含 signal 和增量回调。
-- [x] 请求明确请求标识、purpose、模型、messages、工具声明、thinking、reasoningEffort 和 maxOutputTokens；响应明确完整助手消息、finishReason、usage 及 usageIncomplete。
-- [x] 复用 F0 的 Message、ToolCall、TokenUsage、AppError 和事件字段，不重复定义共享协议或改字段名；同一请求的增量与结束通知使用稳定的 requestId、attemptId。
-- [x] 在已有 src/config/defaults.ts 中将模型取值限定为两个官方名称、reasoningEffort 扩为 low/high/max，补齐 Flash 默认值并将 maxRetries 默认值改为 0；现有退避字段暂不使用。这里只调整类型和常量，不实现 loadConfig。
+**M1-R1：按官方文档修改输出上限默认值**
 
-**M1-2：先测试，再实现请求适配**
+- [ ] 在 defaults.ts 将 maxOutputTokens 改为可选覆盖值，新增按 thinking/reasoningEffort 返回官方默认值的纯函数：disabled 8192、low/high 65536、max 131072。
+- [ ] 适配器在请求未指定 maxOutputTokens 时使用该函数结果映射为 max_tokens；显式值校验为 1—393216 的整数，越界以 config_error 拒绝且不发请求。
+- [ ] 摘要请求（purpose=summary、thinking 强制关闭）使用调用方传入的 summaryMaxOutputTokens，不套用思考模式默认值。
+- [ ] 测试覆盖四种思考状态的默认 max_tokens、显式覆盖、0 与 393217 被拒绝；同步 README 与 .env.example 说明。
 
-- [x] 先写 test/model/adapter.test.ts，覆盖两个模型、思考开关与三档强度、普通文本、content=null 的工具调用及多轮消息往返；运行并确认失败来自尚未实现的适配能力。
-- [x] 在 deepseek-adapter.ts 将自有消息转换为 DeepSeek 消息，将工具声明转换为 function 格式，只包含名称、说明和参数 Schema，不包含 execute。
-- [x] thinking 写入请求体顶层的 thinking.type；开启时发送 reasoning_effort，关闭时显式 disabled 并省略强度；maxOutputTokens 映射为 max_tokens。初版不暴露 temperature、top_p 等采样参数。
-- [x] 请求携带 tools 时，完整回传所有历史助手消息的 reasoning_content，即使历史某轮没有实际调用工具；保留 toolCallId 对应关系，不通过浅拷贝遗漏扩展字段。
-- [x] SDK 未声明的 DeepSeek 字段使用明确扩展类型和 unknown 边界校验处理，不使用 any；返回用量映射到 TokenUsage，缓存用量不重复累加，未知值保持 null。运行 adapter 测试直至通过。
+**M1-R2：拆分首字超时与流空闲超时**
 
-**M1-3：建立唯一的流式请求路径**
+- [ ] 以 firstChunkTimeoutMs、streamIdleTimeoutMs 替换 requestTimeoutMs（DeepSeekClientOptions 与 ModelConfig 同步），校验为正的安全整数且不超过 2147483647。
+- [ ] 首字计时器在发起请求前启动，收到第一个流式分片时清除并启动空闲计时器；之后每收到一个分片重置空闲计时器。等待增量回调的时间不计入空闲间隔，回调完成后再恢复计时。
+- [ ] 两种超时都通过 AbortController 真正中止传输，错误为 code=timeout、details.timeoutKind 分别为 first_chunk / stream_idle；不设置覆盖整个流的总时长计时器。
+- [ ] SDK 的 timeout 选项只作为建连保底，取值与 firstChunkTimeoutMs 一致，超时同样映射为 timeoutKind=first_chunk；不再保留两套语义不同的超时。
+- [ ] 测试（测试框架假时钟）：总时长超过 120s 但分片持续到达的流正常完成；首个分片迟迟不到触发首字超时；中途静默超过空闲阈值触发空闲超时；所有路径清理计时器与监听器；超时后无后续有效增量。
 
-- [x] 先写 test/model/deepseek-client.test.ts，通过测试内注入的 fetch 记录请求和返回本地响应，验证凭证/配置传递、模型名称、stream=true、SDK maxRetries=0；非法模型在发起请求前被拒绝。
-- [x] 在 deepseek-client.ts 显式注入凭证、连接配置和可替换的 fetch，调用适配器构造请求，再消费 SDK 返回的流；每次 generate 最多发起一次请求，不建立额外重试循环。
-- [x] 所有网络、HTTP 和协议失败交给调用方；本模块不执行工具、不重放历史操作。SDK 负责 HTTP、字节解码和 SSE 分帧，不自行重写这些底层能力。
+**M1-R3：工具参数 JSON 交由模块二处理**
 
-**M1-4：在客户端内部累积并发布增量**
+- [ ] 客户端移除对 argumentsJson 的 JSON.parse 与对象类型检查；只校验结构：finish_reason=tool_calls、index 从 0 连续、toolCallId 与 toolName 非空、ID 不重复、参数增量均为字符串。
+- [ ] argumentsJson 原样返回，允许为空字符串或非法 JSON；部分输出与失败响应中仍不暴露可执行调用。
+- [ ] 修改原有“非法参数 JSON 被拒绝”的测试为“原样返回”，并保留重复 ID、缺失字段、截断与中断不得进入执行阶段的测试。
 
-- [x] 在客户端测试中先覆盖中文分片、正文与思考交错、同一片段同时包含两者、多工具参数交错及最终结束片段。
-- [x] reasoning_content 累积到 reasoningContent，并通过 model_delta 的 reasoningContent 通道回调；content 累积到 content，并通过 content 通道回调。两个字段独立检查，不能用互斥分支导致丢失。
-- [x] tool_calls 按工具 index 累积 ID、名称和 argumentsJson；后续仅有参数的片段不得覆盖首片段信息。参数增量先保留在内部，不将残缺调用交给工具执行器。
-- [x] 复用 model_delta、model_end 的固定字段，依次等待增量回调，保持展示顺序；Run 内 seq 由后续事件发布器统一分配，不在客户端生成第二套 Run 事件序号。
-- [x] 结束前读取最终用量，保留 finishReason，返回完整 ModelResponse；历史记录只使用最终完整消息，界面增量不直接提交为历史。
+**M1-R4：按错误映射表分类**
 
-**M1-5：处理结束、取消与超时**
+- [ ] 在 src/shared/errors.ts 新增 output_truncated、content_filtered、provider_overloaded。
+- [ ] 客户端与适配器按第 5.3 节“模型请求”表映射 ErrorCode、retryable 与 details，本地参数非法改为 config_error。
+- [ ] 为表中每一行写一条测试，断言 code、retryable、details 与无自动重发；部分输出保留在 ModelRequestError.partial。
 
-- [x] 先测试重复调用 ID、未知结构、缺失调用字段、缺少正常结束标记、length、过滤和服务端中断；只有正常结束且协议完整的调用才能作为可执行 ToolCall 返回，参数 Schema 校验仍由模块二负责。
-- [x] 保留已知结束原因，未知结构返回协议错误；截断或中断保留可展示的部分输出及失败/截断事实，不提交为完成消息，也不把未知用量填零。
-- [x] 测试并实现用户取消与单次请求超时，默认 requestTimeoutMs=120000；超时覆盖请求建立和读取整个流，真正中止传输。用户取消后不再发布有效增量。
-- [x] 所有结束路径清理计时器与监听器；取消前已完成的统计信息保留。不得用只停止等待但传输仍运行的方式实现超时，也不得创建 Run 到期中止计时器。
-- [x] 对 429、401、连接失败及流中断分别断言没有自动重发；预先取消时允许零次请求，已发起的单次调用最多一次。
+**M1-R5：修订验收**
 
-**M1-6：执行离线验收**
-
-- [x] 在 adapter.test.ts 和 deepseek-client.test.ts 中覆盖全部验收行为；每项行为先写失败测试再实现，并运行对应文件直至通过。
-- [x] 通过测试内 fetch 注入和测试框架时钟模拟响应、取消与超时；使用实际 SDK 读取分片响应验证中文 UTF-8 和 SSE 边界，不只测试预先解析的对象。不创建 FakeTransport、FakeClock 等通用助手。
-- [x] 在 FishCode 根目录运行指定模型测试及 npm run check，检查完整输出；记录通过、失败和未验收项，证据齐备才勾选。不调用真实模型、不运行 npm test 或 npm run build，不提交 Git。
+- [ ] 运行模块一指定测试与 npm run check，检查完整输出；对照第 6.3 节逐项确认后在 Progress.md 记录结果。不调用真实模型，不提交 Git。
+- [ ] 经用户显式同意后，执行一次真实冒烟测试（tools + thinking=high 两轮），在 Progress.md 记录 finish_reason、用量、耗时与消耗。
 
 ### 6.3 验收标准
 
 | 项目 | 通过条件 |
 |---|---|
-| 模型选择 | deepseek-flash、deepseek-v4-pro 映射正确；非法名称在请求前被拒绝 |
+| 模型选择 | deepseek-flash、deepseek-v4-pro 映射正确；非法名称在请求前以 config_error 拒绝 |
 | 思考控制 | 关闭、low、high、max 四种状态的请求参数正确；默认 Flash、enabled、high |
+| 输出上限 | 未配置时 max_tokens 依次为 8192、65536、65536、131072；显式值越界被拒绝；摘要请求使用摘要上限 |
 | 请求适配 | 消息、工具声明和 reasoning_content 转换完整；携带 tools 的三轮“助手调用→工具结果→下一请求”不丢思考或调用关联，执行函数不进入请求 |
 | 流式展示 | 正文与思考持续输出，中文分片正确，同片段双字段均保留；增量拼接与最终完整结果一致 |
-| 工具调用 | 多工具参数交错仍正确关联；重复 ID、残缺、截断或中断调用不能进入执行阶段 |
+| 工具调用 | 多工具参数交错仍正确关联；重复 ID、残缺结构、截断或中断调用不能进入执行阶段；非法参数 JSON 原样返回给模块二 |
 | 结束与用量 | 正确保存结束原因和最终用量，不把未知值填零，不重复计入缓存用量；部分输出不冒充完成消息 |
-| 取消与超时 | 传输实际停止，无后续有效增量，无遗留计时器或监听器；Run 时长仍仅在检查点判断 |
-| 重试边界 | 每次 generate 最多发起一次请求；429、鉴权失败、网络失败或流中断后均不自动重发 |
+| 错误分类 | 第 5.3 节模型请求表中每一行都有对应测试并通过 |
+| 取消与超时 | 首字超时与空闲超时分别生效，持续输出的长流不被中止；传输实际停止，无后续有效增量，无遗留计时器或监听器；Run 时长仍仅在检查点判断 |
+| 重试边界 | 每次 generate 最多发起一次请求；429、鉴权失败、网络失败、超时或流中断后均不自动重发 |
 | 工程检查 | 指定离线测试及静态检查通过，无真实 Key、收费请求或凭证日志；保持三个模型文件的框架 |
 
-**实施后验证命令：** node node_modules/vitest/dist/cli.js --run test/model/adapter.test.ts test/model/deepseek-client.test.ts；npm run check。真实 DeepSeek 接入与不同强度的效果单独验收，不由离线测试代替。
-
-**离线验收记录（2026-10-29）：** 两个指定测试文件共 64 项通过（适配器 24 项、客户端 40 项）；使用实际 SDK 与本地 fetch/字节流响应验证中文分片、工具交错、用量、无重试、取消和完整请求超时。回调收尾取消、观察者阻塞和异常终止块用量保留的 4 项回归测试先失败后通过。npm run check 退出 0，Biome 检查 18 个文件，TypeScript 无错误、警告或提示；git diff --check 通过。Windows、Node v24.14.0、npm 11.11.0；Node 22 和其他平台未实际验收。审查发现的问题已修复，最终由执行者自查；未执行构建、收费请求或 Git 提交。
-
-**真实 API 测试步骤：** 见 README.md 的“添加真实 API 并手动测试”。本地 .fishcode/deepseek-smoke.ts 已准备并通过单独类型检查，只在用户执行命令时调用真实 API；它被 Git 忽略且不属于默认测试。
+**验证命令：** node node_modules/vitest/dist/cli.js --run test/model/adapter.test.ts test/model/deepseek-client.test.ts；npm run check。真实 DeepSeek 接入与不同强度的效果单独验收，不由离线测试代替。
 
 ## 7. 模块二：工具注册与调度
 
@@ -499,12 +462,13 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 
 - [ ] 测试注册、重复名称拒绝、未知工具以及模型声明导出。
 - [ ] 注册时编译 TypeBox schema；声明只导出模型需要的信息，不包含执行函数。
+- [ ] prepare-call 是唯一解析 argumentsJson 的位置：空字符串、非法 JSON、非对象 JSON 均生成 tool_error 结果，content 向模型说明错误以便修正。
 - [ ] JSON.parse 后严格校验，不默认将字符串数字等偷偷转换为合法参数。
 - [ ] 执行前调用 beforeToolCall，允许拒绝；实际执行后调用 afterToolCall。
-- [ ] 校验失败、工具异常和钩子异常使用统一分类；后置钩子错误保留真实执行事实。
+- [ ] 校验失败、工具异常和钩子异常按第 5.3 节统一分类；后置钩子错误保留真实执行事实。
 - [ ] ToolResult 区分模型可读内容和日志详情；错误不能仅写一句文本却仍标记成功。
 
-**验收 M2-A：** 未注册工具、非法 JSON、缺少字段和被拒绝调用的执行次数为 0；三个合法工具定义可在不使用 any 的情况下注册并调用；模型声明可序列化。
+**验收 M2-A：** 未注册工具、空参数、非法 JSON、缺少字段和被拒绝调用的执行次数为 0，且均产生 status=error、sideEffectStatus=none 的结果；合法工具定义可在不使用 any 的情况下注册并调用；模型声明可序列化。
 
 ### M2-B：有上限的批量执行器
 
@@ -559,7 +523,7 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 - [ ] 返回退出码、耗时、输出和截断信息；非零退出码返回错误结果并保留日志。
 - [ ] 超时或取消终止进程树，结束前清理计时器、监听器和文件句柄。
 - [ ] 为运行进程构造明确环境，不自动传入 DeepSeek API Key；项目确有凭证需求时由宿主显式配置。
-- [ ] 提示模型使用 bash 完成 rg 搜索、目录查询、Git diff 和项目规定的检查；读取并遵守目标项目规则。
+- [ ] 工具说明中写明用法边界（执行目录、超时、输出截断）；使用 rg、git diff 等的行为指引放在系统提示词（M4-P）。
 - [ ] 输出过长保留末尾及日志引用；完整日志的读取路径由明确配置允许，不破坏工作区限制。
 - [ ] 不把命令参数校验或 cwd 限制宣称为任意命令的沙箱。
 
@@ -594,22 +558,37 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 
 **验证命令：** node node_modules/vitest/dist/cli.js --run test/tools。Bash/平台测试缺少必要环境时必须列出未验收项，不得把跳过等同于通过。
 
-## 9. 模块四：AgentLoop
+## 9. 模块四：系统提示词与 AgentLoop
+
+### M4-P：系统提示词
+
+**创建文件：** src/agent/system-prompt.ts；test/agent/system-prompt.test.ts。
+
+- [ ] 提供纯函数 buildSystemPrompt(input)，输入为工作区根路径、平台与 shell 类型、已注册工具名称列表、可选项目规则文本（AGENTS.md 原文）；输出 SystemMessage。不读取文件、环境变量或时钟。
+- [ ] 固定段落顺序：角色与目标 → 工作环境（工作区、平台、Bash 类型）→ 工具使用指引 → 编码与验证规范 → 停止与汇报要求 → 项目规则。
+- [ ] 工具使用指引：用 bash 执行 rg/ls/find/git diff 等查询及项目规定的检查；修改前先 read 当前原文；edit 的 oldText 必须唯一且取自最新读取；整文件重写才使用 write 且显式 overwrite；不描述未注册的工具，不重复工具 Schema。
+- [ ] 编码与验证规范：遵守项目规则；修改后运行与改动相关的检查；只依据工具结果报告“已修改/已验证”，不得把计划或推测当作完成；未验证时如实说明。
+- [ ] 停止与汇报要求：任务完成或无法继续时给出最终回答，列出修改文件、执行的检查及其退出结果、未完成项；需要用户决定时停止并提问，不自行扩大范围。
+- [ ] 项目规则段原文嵌入并标明来源，不静默截断；为空时省略整段。
+- [ ] 输出确定：相同输入逐字节相同，不包含时间戳、随机 ID 或每轮变化的内容，便于命中 DeepSeek 前缀缓存；不包含 API Key 或环境变量值。
+
+**验收 M4-P：** 快照测试覆盖有/无项目规则两种情况；相同输入两次输出一致；文本中只出现 read、bash、edit、write 四个工具名；不含凭证或时间信息；项目规则全文保留。
 
 ### M4-L：主循环与历史
 
 **创建文件：** src/agent/agent-loop.ts；test/agent/agent-loop.test.ts。
 
-- [ ] 注入 ModelClient、批量工具执行器、ContextManager、HistoryStore、EventSink 和时钟。
+- [ ] 注入 ModelClient、批量工具执行器、ContextManager、HistoryStore、EventSink、时钟和 M4-P 生成的系统提示词。
+- [ ] 系统提示词作为上下文首条消息交给 ContextManager，与历史分开保存，不随每次 Run 重复追加到历史。
 - [ ] 每次启动只追加一次用户消息，建立 runId；同会话第二个 run 请求明确拒绝。
 - [ ] 每轮执行“检查限制→应用 steer→准备上下文→请求模型→判断响应→执行工具→保存结果”。
 - [ ] 正常无工具响应先检查待应用 steer，无补充才以 model_stop 结束。
 - [ ] 最终队列检查与关闭 steer 接收入口使用一个同步临界操作；发现已接收补充则继续，只有队列为空才进入 closing，之后再等待异步收尾。
 - [ ] 助手工具调用先写入历史，再启动工具；每项结果按原调用顺序提交。
-- [ ] 普通工具错误作为结果继续；客户端请求失败、协议异常、截断、未知副作用和基础设施错误明确结束。
+- [ ] 普通工具错误作为结果继续；模型请求错误、未知副作用和基础设施错误按第 5.3 节映射 StopReason 并结束。
 - [ ] 流式展示与可发送历史分开；不提交残缺工具调用供后续请求使用。
 
-**验收 M4-L：** 脚本模型可完成 read→edit→bash 失败→edit→bash 成功→最终回答；所有工具结果关联正确；模型请求失败后不重放已发生的修改。
+**验收 M4-L：** 脚本模型可完成 read→edit→bash 失败→edit→bash 成功→最终回答；所有工具结果关联正确；模型请求失败后不重放已发生的修改；每次模型请求的首条消息均为同一系统提示词。
 
 ### M4-C：运行限制、主动取消和清理
 
@@ -662,29 +641,30 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 
 **创建文件：** src/context/manager.ts、token-estimator.ts、message-blocks.ts；test/context/token-estimator.test.ts、message-blocks.test.ts、manager.test.ts。
 
-- [ ] 实现 ContextManager.prepare；系统/项目规则、工具声明、摘要、保留历史都参与预算。
-- [ ] 输入预算 = contextWindow - maxOutputTokens - safetyMargin；数值不合法时报配置错误。
+- [ ] 实现 ContextManager.prepare；系统提示词（含项目规则）、工具声明、摘要、保留历史都参与预算。
+- [ ] 输入预算 = contextWindow - 本次请求实际 maxOutputTokens（含第 3.1 节按思考模式取值的默认值）- safetyMargin；数值不合法或预算不为正时报配置错误。
+- [ ] 上下文顺序固定为“系统提示词 → 摘要 → 保留历史”，保持前缀稳定以利缓存。
 - [ ] TokenEstimator 支持未来替换；首版保守估算 + 余量，结合提供方用量校准，明确估算不等于精确计数。
 - [ ] 摘要、裁剪或提示改变后使旧前缀用量参考失效，不能累加旧请求 totalTokens 冒充当前精确长度。
 - [ ] 将助手及全部关联工具结果作为完整交互块；从后向前选择合法保留范围。
-- [ ] 系统/项目规则和最新尚未响应的用户/steer 原文保留；原始历史不删除。
+- [ ] 系统提示词和最新尚未响应的用户/steer 原文保留；原始历史不删除。
 - [ ] 保留消息中的 reasoningContent 完整发送，不能只删思考字段节省窗口。
 
-**验收 M5-T：** 混合中文、代码、工具 schema 和思考字段全部计入；切分后没有孤立工具结果；最新 steer 不被丢弃；已有摘要情况下不会重复发送已摘要历史。
+**验收 M5-T：** 混合中文、代码、工具 schema 和思考字段全部计入；切分后没有孤立工具结果；最新 steer 不被丢弃；已有摘要情况下不会重复发送已摘要历史；思考模式与非思考模式的输入预算按各自输出上限计算。
 
 ### M5-C：结构化滚动摘要
 
 **创建文件：** src/context/compactor.ts、summary-prompt.ts；test/context/compactor.test.ts。
 
 - [ ] 输入超出可用预算时选定旧消息前缀，以“旧摘要 + 新需压缩内容”生成新摘要。
-- [ ] 摘要请求使用 purpose=summary、同一模型、无工具声明、thinking=disabled、独立输出上限。
+- [ ] 摘要请求使用 purpose=summary、同一模型、无工具声明、thinking=disabled、maxOutputTokens=summaryMaxOutputTokens。
 - [ ] 材料序列化为普通资料文本，不伪造待执行工具调用；保留命令、退出码和关键错误，限制冗长日志。
 - [ ] 固定摘要字段：目标、约束、已完成/进行中/失败或未验证、关键决策、文件定位、验证证据、下一步。
 - [ ] 为摘要请求单独计算输入预算：contextWindow - summaryMaxOutputTokens - safetyMargin，并计入摘要说明、旧摘要和本段材料；不能沿用主请求的输出预算。
 - [ ] 待压缩前缀过大时，按完整交互块分段，依次执行“已有摘要 + 下一段材料 → 新摘要”。每条源消息只属于一段，覆盖边界连续；一次 prepare 最多四次逻辑摘要调用。
 - [ ] 单个工具结果过大时，对摘要材料保留命令、状态、错误及日志位置并裁剪冗长内容；单个必要用户消息仍无法放入，或四次摘要不足以覆盖目标前缀时，明确返回 context_error，不发送超限请求。
 - [ ] 文件修改和验证状态以工具结果为依据，不能将调用意图或模型自述当作已完成。
-- [ ] 正常且完整、非空、符合结构的摘要才能成为 checkpoint；失败、取消、length 保留旧检查点。
+- [ ] 正常且完整、非空、符合结构的摘要才能成为 checkpoint；失败、取消、length 保留旧检查点，错误按第 5.3 节记录。
 - [ ] 摘要成功后重建上下文并再次估算；必要保留内容仍超预算时返回 context_error，不能无限摘要。
 - [ ] 所有分段都成功后才提交新的 checkpoint；中途失败保留原检查点。已发生的各段摘要用量通过事件及错误元数据保留，不能因未提交而漏记。
 - [ ] 摘要中的路径和结论用于定位；实际 edit 前仍以当前读取原文为准。
@@ -741,23 +721,23 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 **创建文件：** src/cli/main.ts、commands.ts、render.ts；test/cli/cli.test.ts；完善 README.md。
 
 - [ ] 参数支持 --workspace、--session、--prompt；同进程交互输入在空闲时启动，在运行时走 steer。
-- [ ] main.ts 在首次请求前读取 workspace/AGENTS.md（存在时）作为项目规则传入 ContextManager；规则内容不静默截断，超预算明确报错。
+- [ ] main.ts 在首次请求前读取 workspace/AGENTS.md（存在时），原文传给 buildSystemPrompt（M4-P）；规则内容不静默截断，超预算明确报错。
 - [ ] 支持 /cancel、/exit、/continue；Ctrl+C 在运行时取消，在空闲时退出。退出前等待子进程与记录清理。
 - [ ] /continue 表示显式续接上次中断任务，在新 Run 中按顺序应用此前未应用 steer，并先核查 unknown 工具结果；普通新任务不自动继承待应用队列。不自动重放工具。
 - [ ] closing/stopping 期间的输入明确告知未提交，保存在 CLI 草稿中；空闲后由用户重发或续接，不自动变成 follow_up。
 - [ ] 渲染模型文本、工具状态、待应用/已应用 steer、压缩状态和最终停止原因；不把 reasoning_content 全量打印为默认日志。
 - [ ] 恢复会话时显示中断和待核查状态；不自动继续历史中断任务。
 - [ ] 明确非交互退出码：0=model_stop，1=运行失败，2=配置/参数错误，3=运行限制停止，130=用户取消。退出码 0 仅表示循环正常停止。
-- [ ] 读取配置并创建模型、注册四工具、构建上下文和会话实例；核心模块不反向依赖 CLI。
+- [ ] 读取配置并创建模型、注册四工具、生成系统提示词、构建上下文和会话实例；核心模块不反向依赖 CLI。
 - [ ] README 提供 PowerShell 和 Bash 的启动示例、依赖检查方式、已验证范围和限制。
 
 **验收 M6-C：** 启动参数正确；流式渲染不阻止 steer 输入；运行中追加不触发第二个 Run；Ctrl+C 后无活动子进程；恢复日志可继续提问。
 
 **验证命令：** node node_modules/vitest/dist/cli.js --run test/session test/cli；npm run check。
 
-## 13. 集成验收、实施节奏与交付
+## 12. 集成验收、实施节奏与交付
 
-### 13.1 确定性编码闭环
+### 12.1 确定性编码闭环
 
 **创建文件：** test/integration/coding-loop.test.ts、resume-session.test.ts；临时创建示例项目及 node:test 校验。
 
@@ -777,7 +757,7 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 
 **验证命令：** node node_modules/vitest/dist/cli.js --run test/integration；npm run check。最终只在 FishCode 运行以上命令，不运行 Pi 的整仓测试。
 
-### 13.2 真实模型效果验收（独立后续步骤）
+### 12.2 真实模型效果验收（独立后续步骤）
 
 - 单独显式启用真实 DeepSeek；不得由默认测试或启动安装自动触发。
 - 准备固定仓库版本、任务、预算和校验器，记录任务成功数/总数、人工介入、耗时、用量及失败原因。
@@ -785,27 +765,27 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 - 可从“定位代码、修复小缺陷、增加测试、跨文件修改”四类任务开始。
 - 后续验证生成完整前后端应用时，增加真实接口、持久化和浏览器端到端校验；目前不宣称已完成。
 
-### 13.3 每个任务的执行节奏
+### 12.3 每个任务的执行节奏
 
 - [ ] 读取本任务涉及的文件和适用规则，核对相邻模块接口。
 - [ ] 先写表中验收行为的失败测试，并运行确认失败原因正确。
 - [ ] 实现满足该测试的最小功能。
 - [ ] 运行对应模块测试并修复问题。
 - [ ] 运行 npm run check，检查完整输出。
-- [ ] 对照本计划逐项确认验收；只有证据齐备才能勾选。
+- [ ] 对照本计划逐项确认验收；证据齐备后勾选，并在 Progress.md 记录日期、环境、命令与结果。
 - [ ] 用户要求提交时才显式暂存本任务文件并提交；本计划不要求自动 commit。
 
-### 13.4 阶段完成定义
+### 12.4 阶段完成定义
 
 | 阶段 | 交付结果 |
 |---|---|
 | A：F0 + M1 + M2 | 有类型的模型调用与工具调度，可用假响应验证 |
-| B：M3 + M4 | 四工具与多轮循环，可取消、可补充、可限制、可追查 |
+| B：M3 + M4 | 四工具、系统提示词与多轮循环，可取消、可补充、可限制、可追查 |
 | C：M5 | 长会话可压缩且保留约束、工具配对和思考协议 |
 | D：M6 + 集成验收 | CLI 可使用，会话可恢复，确定性编码闭环有证据 |
 | E：独立真实验收 | 获得真实 DeepSeek 成功率与成本数据，而非预设指标 |
 
-## 14. 参考实现与资料
+## 13. 参考实现与资料
 
 以下仅用于理解机制和核对协议；FishCode 的自有接口以本计划为准。
 
@@ -816,6 +796,7 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 - Pi Agent 状态、steer 和取消：E:/Code/pi/packages/agent/src/agent.ts
 - Pi 工具接口：E:/Code/pi/packages/agent/src/types.ts
 - Pi 四工具与可替换底层操作：E:/Code/pi/packages/coding-agent/src/core/tools/
+- Pi 系统提示词：E:/Code/pi/packages/coding-agent/src/core/（实施 M4-P 前定位具体文件）
 - Pi 压缩实现：E:/Code/pi/packages/coding-agent/src/core/compaction/compaction.ts
 - Pi 压缩说明：E:/Code/pi/packages/coding-agent/docs/compaction.md
 - [DeepSeek 接入](https://api-docs.deepseek.com/)
@@ -825,4 +806,3 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 - [DeepSeek 错误码](https://api-docs.deepseek.com/quick_start/error_codes/)
 
 实施前核对所选模型当前能力和安装后的 SDK 类型；不要将旧模型标识、上下文窗口或第三方兼容行为当作固定事实。
-
