@@ -11,15 +11,33 @@ const user: Message = {
 };
 
 describe("DeepSeek request adaptation", () => {
-	it("uses Flash with explicit thinking, high effort and a streamed output budget by default", () => {
+	it("uses Flash with explicit thinking, high effort and the official thinking output default", () => {
 		expect(buildDeepSeekRequest({ requestId: "r1", messages: [user] })).toMatchObject({
 			model: "deepseek-flash",
 			messages: [{ role: "user", content: "查看文件" }],
 			stream: true,
 			thinking: { type: "enabled" },
 			reasoning_effort: "high",
-			max_tokens: 8192,
+			max_tokens: 65536,
 		});
+	});
+
+	it.each([
+		["disabled", "high", 8192],
+		["enabled", "low", 65536],
+		["enabled", "high", 65536],
+		["enabled", "max", 131072],
+	] as const)("defaults max_tokens for thinking=%s effort=%s to %i", (thinking, reasoningEffort, expected) => {
+		expect(buildDeepSeekRequest({ requestId: "r1", messages: [user], thinking, reasoningEffort }).max_tokens).toBe(
+			expected,
+		);
+	});
+
+	it.each([1, 1000, 393216])("lets an explicit output budget %i override every mode", (maxOutputTokens) => {
+		for (const reasoningEffort of ["low", "high", "max"] as const)
+			expect(
+				buildDeepSeekRequest({ requestId: "r1", messages: [user], reasoningEffort, maxOutputTokens }).max_tokens,
+			).toBe(maxOutputTokens);
 	});
 
 	it.each(["deepseek-flash", "deepseek-v4-pro"] as const)("sends %s without changing the official ID", (model) => {
@@ -95,6 +113,16 @@ describe("DeepSeek request adaptation", () => {
 		expect(messages[1]).toHaveProperty("reasoningContent", "先读代码");
 	});
 
+	it("uses the non-thinking default for a summary without an explicit budget", () => {
+		const body = buildDeepSeekRequest({
+			requestId: "s1",
+			purpose: "summary",
+			messages: [user],
+			reasoningEffort: "max",
+		});
+		expect(body).toMatchObject({ max_tokens: 8192, thinking: { type: "disabled" } });
+	});
+
 	it("uses a separate summary output budget with no tools or thinking", () => {
 		const body = buildDeepSeekRequest({
 			requestId: "s1",
@@ -126,11 +154,16 @@ describe("DeepSeek request adaptation", () => {
 		expect(body.messages[1]).toEqual({ role: "assistant", content: "答案" });
 	});
 
-	it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])("rejects invalid output budget %s", (maxOutputTokens) => {
-		expect(() => buildDeepSeekRequest({ requestId: "r1", messages: [user], maxOutputTokens })).toThrow();
-	});
+	it.each([0, -1, 1.5, 393217, Number.NaN, Number.POSITIVE_INFINITY])(
+		"rejects invalid output budget %s as a configuration error",
+		(maxOutputTokens) => {
+			expect(() => buildDeepSeekRequest({ requestId: "r1", messages: [user], maxOutputTokens })).toThrow(
+				expect.objectContaining({ code: "config_error", retryable: false, details: { field: "maxOutputTokens" } }),
+			);
+		},
+	);
 
-	it("rejects an unsupported model before creating an API request", () => {
+	it("rejects an unsupported model as a configuration error before creating an API request", () => {
 		expect(() =>
 			buildDeepSeekRequest({
 				requestId: "r1",
@@ -138,12 +171,25 @@ describe("DeepSeek request adaptation", () => {
 				// @ts-expect-error Exercise the runtime boundary for callers outside TypeScript.
 				model: "deepseek-old",
 			}),
-		).toThrow();
+		).toThrow(expect.objectContaining({ code: "config_error", details: { field: "model" } }));
 	});
 
-	it("rejects duplicate tool declarations", () => {
+	it("rejects an unsupported reasoning effort as a configuration error", () => {
+		expect(() =>
+			buildDeepSeekRequest({
+				requestId: "r1",
+				messages: [user],
+				// @ts-expect-error Runtime boundary: the project expresses "none" through thinking=disabled.
+				reasoningEffort: "none",
+			}),
+		).toThrow(expect.objectContaining({ code: "config_error", details: { field: "reasoningEffort" } }));
+	});
+
+	it("rejects duplicate tool declarations as a configuration error", () => {
 		const tool = { toolName: "read" as const, description: "Read", parametersSchema: Type.Object({}) };
-		expect(() => buildDeepSeekRequest({ requestId: "r1", messages: [user], tools: [tool, tool] })).toThrow();
+		expect(() => buildDeepSeekRequest({ requestId: "r1", messages: [user], tools: [tool, tool] })).toThrow(
+			expect.objectContaining({ code: "config_error", details: { field: "tools" } }),
+		);
 	});
 });
 

@@ -8,7 +8,8 @@
 |---|---|---|---|
 | F0 项目基础、配置入口与共享协议 | 已完成并验收 | 2026-10-28 | 见下方 F0 记录 |
 | M1 DeepSeek 客户端首版（原 M1-1 至 M1-6） | 离线实现与验收完成 | 2026-10-29 | 真实 API 未执行 |
-| M1-R1 至 M1-R5 修订 | 待实施 | — | 2026-10-29 计划修订新增：官方输出上限默认值、首字/空闲超时、参数 JSON 交由 M2、错误映射表 |
+| M1-R1 至 M1-R4 修订 | 离线实现与验收完成 | 2026-10-29 | 见下方 M1 修订记录 |
+| M1-R5 真实冒烟测试 | 已完成 | 2026-10-30 | Flash 与 Pro 两轮工具调用均通过；思考增量已在 Pro 上实际验证 |
 | 配置读取与校验 | 未开始 | — | loadConfig 仍明确返回 config_not_implemented |
 | M2—M6、集成验收、真实效果验收 | 未开始 | — | — |
 
@@ -52,7 +53,56 @@
 
 **未验收：** 真实 DeepSeek 请求；Node 22 与其他平台。
 
-**已知待修订（2026-10-29 计划评审）：** 首版的 maxOutputTokens 固定为 8192，与官方思考模式默认值（64K/128K）不符；超时覆盖整个流，长推理会被误杀；参数 JSON 在 M1 解析并整体拒绝，与 M2 的职责冲突；length 等结束原因未按错误映射表分类。对应修订任务为 Plan.md 的 M1-R1 至 M1-R5。
+**已知待修订（2026-10-29 计划评审，已由下方 M1 修订完成）：** 首版的 maxOutputTokens 固定为 8192，与官方思考模式默认值（64K/128K）不符；超时覆盖整个流，长推理会被误杀；参数 JSON 在 M1 解析并整体拒绝，与 M2 的职责冲突；length 等结束原因未按错误映射表分类。对应修订任务为 Plan.md 的 M1-R1 至 M1-R5。
+
+## M1 修订（M1-R1 至 M1-R5）
+
+**完成内容（2026-10-29）：**
+
+- M1-R1 输出上限：`ModelConfig.maxOutputTokens` 改为 `number | null`，`MODEL_DEFAULTS.maxOutputTokens=null`；defaults.ts 新增 `defaultMaxOutputTokens(thinking, effort)`（disabled 8192、low/high 65536、max 131072）与 `MAX_OUTPUT_TOKENS_LIMIT=393216`。适配器未指定时按实际思考模式取默认值（摘要请求强制关闭思考，因此未给上限时为 8192），显式值超出 1—393216 以 config_error 拒绝。
+- M1-R2 超时：`requestTimeoutMs` 由 `firstChunkTimeoutMs`（120000）与 `streamIdleTimeoutMs`（60000）替代，ModelConfig、DeepSeekClientOptions、MODEL_DEFAULTS 同步。客户端同一时刻只运行一个计时器：发起请求前启动首字计时器，每收到一个分片暂停计时，处理完该分片（包括等待观察者回调）后启动空闲计时器。两种超时都中止传输，错误为 `timeout`、retryable=true、`details.timeoutKind` 为 first_chunk / stream_idle。SDK `timeout` 取值同 firstChunkTimeoutMs，只覆盖等待响应头的阶段；它触发的 APIConnectionTimeoutError 同样映射为 first_chunk。不设整个流的总时长超时。
+- M1-R3 工具参数：移除 argumentsJson 的 JSON.parse 与对象检查，只校验结构（tool_calls 结束原因、index 从 0 连续、ID/名称非空、ID 不重复）；空字符串、非法 JSON、数组等原样返回。
+- M1-R4 错误分类：errors.ts 新增 output_truncated、content_filtered、provider_overloaded；客户端新增 abortFailure、finishFailure、httpFailure，按 Plan 第 5.3 节映射；本地请求参数与构造参数错误统一为 config_error，并在 details.field 中记录字段名。Plan 第 5.3 节补充了“其他 4xx / 5xx”两行，对应实现中的兜底分支。
+- 文档：README 的能力说明、配置字段、环境变量与手动测试排错说明已同步；.env.example 中 DEEPSEEK_MAX_OUTPUT_TOKENS 改为可选（注释掉）；本地 .fishcode/deepseek-smoke.ts 与 README 中的同名示例改为仅在设置该变量时传入 maxOutputTokens。
+
+**测试变更：** 先修改测试并运行，37 项按预期失败（新默认值、config_error、错误映射、原样返回参数、首字/空闲超时及构造参数校验）；实现后全部通过。适配器新增各思考状态默认值、显式覆盖、上限边界、摘要默认值、`none` 强度被拒绝等用例。客户端用例调整如下：
+- 原“请求截止时间”用例改为首字超时（fetch 挂起、已收响应头但无分片两种情况）和流空闲超时；
+- 新增“总时长超过两个阈值但分片持续到达时正常完成”和“慢观察者不计入空闲时间”；
+- 原“阻塞观察者在截止时间后返回”改为“阻塞观察者不触发超时，用户取消后释放”；
+- 原“非法参数 JSON 被拒绝”改为原样返回；
+- HTTP 状态与结束原因按映射表逐行断言 code 与 retryable。
+
+**离线验收记录（2026-10-29）：** `node node_modules/vitest/dist/cli.js --run test/model/adapter.test.ts test/model/deepseek-client.test.ts` 共 89 项通过；`npm run check` 退出 0，Biome 检查 18 个文件，TypeScript 无错误；`git diff --check` 通过；本地冒烟脚本单独执行 `tsc --ignoreConfig --noEmit --strict ...` 退出 0。未调用真实模型，未执行构建，未提交 Git。
+
+**行为说明：** 等待观察者的时间不计入超时，所以永不返回的观察者会让 generate 一直等待，直到用户取消；model_end 在流结束后发出，此时也不再有超时。观察者隔离由 M4-E 的事件发布器负责。
+
+**未验收：** Node 22 与其他平台；思考内容的真实流式输出（见下方 M1-R5 记录）。
+
+## M1-R5：真实 DeepSeek 冒烟测试
+
+**执行（2026-10-30）：** 用户在本机 PowerShell 运行 `node .fishcode/deepseek-tools-smoke.ts`（Windows、Node v24.14.0）。Key 只放在当前终端的环境变量里，未写入文件或对话。参数：deepseek-flash，thinking=enabled，reasoningEffort=high，max_tokens 未设置（按默认值应为 65536），声明一个 read 工具。
+
+| 轮次 | 结果 | 耗时 | 首个增量 | 用量（输入 / 输出 / 合计；缓存命中 / 未命中） |
+|---|---|---|---|---|
+| 1：请求读取文件 | finishReason=tool_calls；1 个 read 调用，参数 `{"path": "src/magic.ts"}` 是合法 JSON | 1279 ms | 无增量事件 | 332 / 40 / 372；0 / 332 |
+| 2：回传助手消息与工具结果 | finishReason=stop；回答 `4721`，与假文件内容一致 | 1566 ms | 1552 ms | 395 / 3 / 398；256 / 139 |
+
+**结论：** 协议层验收通过。工具调用在流中累积完整，toolCallId 关联正确；第 2 轮带工具回传助手消息时没有返回 400；用量字段齐全（usageIncomplete=false），第 2 轮的前缀缓存命中 256 个 token。两轮合计 770 个 token。按官方单价计算的金额没有核实，未记录。
+
+**待核查：** 两轮的 reasoningContent 都是 0 字，也没有任何思考增量。第 1 轮连正文增量都没有，工具参数也只出现在最终结果里（客户端目前不为参数发布增量）。本地模拟 SSE 服务验证过：同一客户端能正确累积 `delta.reasoning_content` 并发布 reasoningContent 增量，字段名与官方文档一致。可能的原因有两个：一是 Flash 对这种简单请求没有输出思考内容；二是请求体里的 thinking 字段没有生效。脚本已加诊断开关 `DEEPSEEK_SMOKE_DEBUG=1`，会输出实际发送的 model、thinking、reasoning_effort、max_tokens 和请求字段名，以及原始流中每个 delta 字段的片段数和字数；不会输出 Key 或消息正文。用该开关再运行一次，并换用较难的问题或 deepseek-v4-pro，即可区分是哪种原因。
+
+**诊断复测（2026-10-30，DEEPSEEK_SMOKE_DEBUG=1）：** 两个模型的实际请求都包含 `thinking: {type: "enabled"}`、`reasoning_effort: "high"`、`max_tokens: 65536` 和 tools，说明 M1-R1 的默认值生效、思考参数也确实发了出去。
+
+| 模型 / 轮次 | 原始流 reasoning_content | 客户端累积 | 结果 | 耗时 | 用量（输入 / 输出 / 合计；缓存命中 / 未命中） |
+|---|---|---|---|---|---|
+| Flash / 1 | 2 个片段，0 字 | 0 字，0 次增量 | tool_calls，参数合法 | 2515 ms | 332 / 40 / 372；128 / 204 |
+| Flash / 2 | 4 个片段，0 字 | 0 字 | stop，`4721` | 497 ms | 395 / 3 / 398；256 / 139 |
+| Pro / 1 | 24 个片段，77 字 | 77 字，22 次增量 | tool_calls，参数合法 | 1409 ms（首个增量 863 ms） | 395 / 68 / 463；0 / 395 |
+| Pro / 2 | 4 个片段，0 字 | 0 字 | stop，`4721` | 631 ms | 486 / 3 / 489；384 / 102 |
+
+**结论：** 客户端行为正确。Pro 第 1 轮原始流中的 77 字思考内容被完整累积；22 次增量与 24 个片段的差额是空字符串或 null 片段，客户端按设计不发布空增量。Flash 两轮和 Pro 第 2 轮的原始流里虽有 reasoning_content 字段，但内容为空，说明是服务端在这些简单请求上没有输出思考，不是参数没生效或客户端解析遗漏。Pro 第 1 轮的思考内容在第 2 轮被回传，请求没有返回 400，验证了带工具时回传 reasoning_content 的路径。
+
+**后续注意：** 即使开启思考，reasoningContent 也可能为空或 null。M4 的 Loop、M6 的界面以及测试都不能假定每轮必有思考内容；回传时空值按现有适配器规则发送空字符串。复测共消耗 770 + 952 = 1722 个 token（首次运行另有 770 个 token），金额未核实。
 
 ## 计划修订记录
 

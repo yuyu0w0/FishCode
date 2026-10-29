@@ -2,7 +2,7 @@
 
 FishCode 是使用 TypeScript 和 Node.js 自主实现的单 Agent 编码 CLI。完整规格和任务见 [Plan.md](Plan.md)。
 
-当前完成 F0 和模块一：工程配置、共享协议、配置入口及 DeepSeek 流式客户端。模块一支持 Flash/Pro、思考开关与 low/high/max、增量事件、取消、单次请求超时和用量统计，关闭自动重试。配置读取与校验、四工具、AgentLoop、上下文压缩、会话存储和 CLI 尚未实现。
+当前完成 F0 和模块一：工程配置、共享协议、配置入口及 DeepSeek 流式客户端。模块一支持 Flash/Pro、思考开关与 low/high/max、按思考模式取官方默认值的输出上限、增量事件、取消、首字超时与流空闲超时、按 Plan.md 第 5.3 节分类的错误和用量统计，关闭自动重试。各阶段完成情况与验收记录见 [Progress.md](Progress.md)。配置读取与校验、四工具、AgentLoop、上下文压缩、会话存储和 CLI 尚未实现。
 
 ## 环境
 
@@ -56,20 +56,20 @@ npm run check
 | retryable | false |
 | details | null |
 
-此入口不会返回默认配置冒充加载成功。默认常量位于 `src/config/defaults.ts`，分为 `MODEL_DEFAULTS`、`TOOLS_DEFAULTS`、`RUN_DEFAULTS`、`CONTEXT_DEFAULTS`；状态目录名称为 `.fishcode`。模块一默认模型为 deepseek-flash、thinking=enabled、reasoningEffort=high、maxRetries=0；API Key 和上下文窗口没有默认值。退避字段暂不使用。
+此入口不会返回默认配置冒充加载成功。默认常量位于 `src/config/defaults.ts`，分为 `MODEL_DEFAULTS`、`TOOLS_DEFAULTS`、`RUN_DEFAULTS`、`CONTEXT_DEFAULTS`；状态目录名称为 `.fishcode`。模块一默认模型为 deepseek-flash、thinking=enabled、reasoningEffort=high、maxRetries=0；maxOutputTokens 默认为 null，即按官方默认值随模式取值（关闭思考 8192，low/high 65536，max 131072），显式值范围 1—393216；firstChunkTimeoutMs=120000、streamIdleTimeoutMs=60000，不设整个流的总时长超时；API Key 和上下文窗口没有默认值。退避字段暂不使用。
 
 后续配置按以下四组组织；目前只定义类型和常量：
 
 | 分组 | 字段 |
 |---|---|
-| model | apiKey、baseURL、model、contextWindow、maxOutputTokens、requestTimeoutMs、maxRetries、retryBaseDelayMs、retryMaxDelayMs、retryJitterMaxMs、thinking、reasoningEffort |
+| model | apiKey、baseURL、model、contextWindow、maxOutputTokens、firstChunkTimeoutMs、streamIdleTimeoutMs、maxRetries、retryBaseDelayMs、retryMaxDelayMs、retryJitterMaxMs、thinking、reasoningEffort |
 | tools | maxConcurrency、readDefaultLines、readMaxOutputBytes、bashDefaultTimeoutMs、bashMaxTimeoutMs、bashPath |
 | run | maxTurns、maxToolCalls、maxDurationMs |
 | context | contextSafetyMarginTokens、keepRecentTokens、summaryMaxOutputTokens、maxSummaryCallsPerPrepare |
 
 规划中的配置文件为 `<FISHCODE_HOME>/settings.json`，环境变量优先于文件，文件优先于默认值。`model.apiKey` 只属于内存配置，禁止写入 settings.json、会话和日志。文件读取、优先级合并、版本、凭证和预算校验留待后续配置任务实现。
 
-[.env.example](.env.example) 包含七个规划变量，与配置字段对应如下。所有占位值都必须替换；本阶段不会自动读取 `.env` 或应用环境变量。
+[.env.example](.env.example) 包含七个规划变量，与配置字段对应如下。除可选的 DEEPSEEK_MAX_OUTPUT_TOKENS 外，所有占位值都必须替换；本阶段不会自动读取 `.env` 或应用环境变量。
 
 | 环境变量 | 规划用途 |
 |---|---|
@@ -77,7 +77,7 @@ npm run check
 | DEEPSEEK_BASE_URL | model.baseURL |
 | DEEPSEEK_MODEL | model.model，核对当前模型名称 |
 | DEEPSEEK_CONTEXT_WINDOW | model.contextWindow，核对模型实际窗口 |
-| DEEPSEEK_MAX_OUTPUT_TOKENS | model.maxOutputTokens |
+| DEEPSEEK_MAX_OUTPUT_TOKENS | model.maxOutputTokens；不设置时按思考模式使用官方默认值 |
 | FISHCODE_HOME | 状态目录与 settings.json 位置；未指定时规划为用户目录下的 .fishcode |
 | FISHCODE_BASH_PATH | tools.bashPath，Windows 显式指定 Git Bash 可执行文件 |
 
@@ -178,7 +178,9 @@ try {
   const client = new DeepSeekClient({ apiKey: process.env.DEEPSEEK_API_KEY ?? "" });
   const result = await client.generate({
     requestId: randomUUID(), model, thinking, reasoningEffort,
-    maxOutputTokens: Number(process.env.DEEPSEEK_MAX_OUTPUT_TOKENS ?? "8192"),
+    // Omitted by default: the client then uses the official per-mode default (8K / 64K / 128K).
+    ...(process.env.DEEPSEEK_MAX_OUTPUT_TOKENS
+      ? { maxOutputTokens: Number(process.env.DEEPSEEK_MAX_OUTPUT_TOKENS) } : {}),
     messages: [{
       messageId: randomUUID(), role: "user", content: "计算 37 × 49，最终答案只写数字。",
       createdAt: new Date().toISOString(),
@@ -220,5 +222,5 @@ node .fishcode/deepseek-smoke.ts
 ```
 
 4. 确认出现 content 增量、answer 为 1813、finishReason 为 stop，并记录实际 usage。再设置 DEEPSEEK_THINKING=enabled，分别将 DEEPSEEK_REASONING_EFFORT 改为 low/high/max，每种状态独立运行同一命令。最后将 DEEPSEEK_MODEL 改为 deepseek-v4-pro，分别验证关闭思考和三档强度。短响应可能只有一个增量，不要求固定片段数量。
-5. 开启思考时核查 reasoningContent 增量；按 Ctrl+C 验证主动取消。若 finishReason=length，说明预算耗尽，需显式提高 DEEPSEEK_MAX_OUTPUT_TOKENS 后重新运行；该上限包含思考与正文。401 核对 Key，402 核对额度，429 稍后手动重试；客户端不会自动重发。
+5. 开启思考时核查 reasoningContent 增量；按 Ctrl+C 验证主动取消。若错误码为 output_truncated（finishReason=length），说明输出上限耗尽；未设置 DEEPSEEK_MAX_OUTPUT_TOKENS 时已使用官方默认值，可显式调高（最大 393216）后重新运行。若错误码为 timeout，details.timeoutKind 区分首字超时（first_chunk）与流空闲超时（stream_idle）。401 核对 Key，402 核对额度，429 稍后手动重试；客户端不会自动重发。
 6. 结束后执行 `Remove-Item Env:DEEPSEEK_API_KEY` 清除当前终端变量。记录所测模型、模式、强度、结束原因和实际用量；未运行的组合列为未验收。

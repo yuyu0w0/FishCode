@@ -9,6 +9,12 @@ export type ErrorCode =
 	| "config_error"
 	| "protocol_error"
 	| "transport_error"
+	/** finish_reason=length: the output budget ran out before the response completed. */
+	| "output_truncated"
+	/** finish_reason=content_filter. */
+	| "content_filtered"
+	/** finish_reason=insufficient_system_resource or HTTP 503. */
+	| "provider_overloaded"
 	| "tool_error"
 	| "context_error"
 	| "persistence_error"

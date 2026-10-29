@@ -14,6 +14,7 @@ export interface ModelRequest {
 	readonly tools?: readonly ModelTool[];
 	readonly thinking?: ThinkingMode;
 	readonly reasoningEffort?: ReasoningEffort;
+	/** Explicit max_tokens (1–393216); omitted uses the official default for the effective thinking mode. */
 	readonly maxOutputTokens?: number;
 }
 
@@ -40,7 +41,10 @@ export interface ModelClient {
 export interface DeepSeekClientOptions {
 	readonly apiKey: string;
 	readonly baseURL?: string;
-	readonly requestTimeoutMs?: number;
+	/** Wait from sending the request until the first streamed chunk; also bounds the SDK's header wait. */
+	readonly firstChunkTimeoutMs?: number;
+	/** Longest gap between streamed chunks; time spent awaiting onEvent observers is not counted. */
+	readonly streamIdleTimeoutMs?: number;
 	readonly fetch?: typeof globalThis.fetch;
 }
 

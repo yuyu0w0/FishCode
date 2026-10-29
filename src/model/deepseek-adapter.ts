@@ -2,7 +2,7 @@ import type {
 	ChatCompletionAssistantMessageParam,
 	ChatCompletionCreateParamsStreaming,
 } from "openai/resources/chat/completions";
-import { MODEL_DEFAULTS } from "../config/defaults.ts";
+import { defaultMaxOutputTokens, MAX_OUTPUT_TOKENS_LIMIT, MODEL_DEFAULTS } from "../config/defaults.ts";
 import type { Message, ModelFinishReason, TokenUsage } from "../shared/messages.ts";
 import { type ModelRequest, ModelRequestError } from "./types.ts";
 
@@ -14,6 +14,11 @@ export function protocolError(message: string): never {
 	throw new ModelRequestError({ code: "protocol_error", message, retryable: false, details: null });
 }
 
+/** Invalid local request parameters are caller configuration errors, detected before any transport use. */
+export function configError(field: string, message: string): never {
+	throw new ModelRequestError({ code: "config_error", message, retryable: false, details: { field } });
+}
+
 function record(value: unknown): Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) protocolError("Expected a JSON object");
 	return value as Record<string, unknown>;
@@ -23,19 +28,23 @@ export function buildDeepSeekRequest(request: ModelRequest): DeepSeekRequest {
 	const model = request.model ?? MODEL_DEFAULTS.model;
 	const thinking = request.purpose === "summary" ? "disabled" : (request.thinking ?? MODEL_DEFAULTS.thinking);
 	const effort = request.reasoningEffort ?? MODEL_DEFAULTS.reasoningEffort;
-	const maxTokens = request.maxOutputTokens ?? MODEL_DEFAULTS.maxOutputTokens;
-	if (model !== "deepseek-flash" && model !== "deepseek-v4-pro") protocolError("Unsupported DeepSeek model");
-	if (thinking !== "enabled" && thinking !== "disabled") protocolError("Unsupported thinking mode");
-	if (effort !== "low" && effort !== "high" && effort !== "max") protocolError("Unsupported reasoning effort");
+	if (model !== "deepseek-flash" && model !== "deepseek-v4-pro") configError("model", "Unsupported DeepSeek model");
+	if (thinking !== "enabled" && thinking !== "disabled") configError("thinking", "Unsupported thinking mode");
+	if (effort !== "low" && effort !== "high" && effort !== "max")
+		configError("reasoningEffort", "Unsupported reasoning effort");
 	if (request.purpose !== undefined && request.purpose !== "agent" && request.purpose !== "summary")
-		protocolError("Unsupported request purpose");
-	if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0) protocolError("maxOutputTokens must be a positive integer");
-	if (typeof request.requestId !== "string" || !request.requestId.trim()) protocolError("requestId is required");
-	if (!Array.isArray(request.messages) || request.messages.length === 0) protocolError("messages must not be empty");
+		configError("purpose", "Unsupported request purpose");
+	const maxTokens = request.maxOutputTokens ?? defaultMaxOutputTokens(thinking, effort);
+	if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0 || maxTokens > MAX_OUTPUT_TOKENS_LIMIT)
+		configError("maxOutputTokens", `maxOutputTokens must be an integer from 1 to ${MAX_OUTPUT_TOKENS_LIMIT}`);
+	if (typeof request.requestId !== "string" || !request.requestId.trim())
+		configError("requestId", "requestId is required");
+	if (!Array.isArray(request.messages) || request.messages.length === 0)
+		configError("messages", "messages must not be empty");
 	const tools = request.purpose === "summary" ? [] : (request.tools ?? []);
 	const names = new Set<string>();
 	for (const tool of tools) {
-		if (names.has(tool.toolName)) protocolError("Duplicate tool declaration");
+		if (names.has(tool.toolName)) configError("tools", "Duplicate tool declaration");
 		names.add(tool.toolName);
 	}
 	return {
@@ -79,7 +88,7 @@ export function buildDeepSeekRequest(request: ModelRequest): DeepSeekRequest {
 					return assistant;
 				}
 				default:
-					return protocolError("Unsupported message role");
+					return configError("messages", "Unsupported message role");
 			}
 		}),
 	};

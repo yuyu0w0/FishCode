@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
 import OpenAI, { APIConnectionTimeoutError, APIError } from "openai";
-import { MODEL_DEFAULTS } from "../config/defaults.ts";
+import { MAX_TIMEOUT_MS, MODEL_DEFAULTS } from "../config/defaults.ts";
 import type { AppError } from "../shared/errors.ts";
 import type { ModelFinishReason, ToolCall } from "../shared/messages.ts";
-import { buildDeepSeekRequest, parseDeepSeekChunk, parseDeepSeekUsage, protocolError } from "./deepseek-adapter.ts";
+import {
+	buildDeepSeekRequest,
+	configError,
+	parseDeepSeekChunk,
+	parseDeepSeekUsage,
+	protocolError,
+} from "./deepseek-adapter.ts";
 import {
 	type DeepSeekClientOptions,
 	type GenerateOptions,
@@ -14,25 +20,94 @@ import {
 	type ModelResponse,
 } from "./types.ts";
 
+type TimeoutKind = "first_chunk" | "stream_idle";
+type AbortReason = "cancelled" | TimeoutKind;
+
+function timeoutOption(field: string, value: number): number {
+	if (!Number.isSafeInteger(value) || value <= 0 || value > MAX_TIMEOUT_MS)
+		configError(field, `${field} must be an integer from 1 to ${MAX_TIMEOUT_MS}`);
+	return value;
+}
+
+/** Plan section 5.3: user cancellation is final; either timeout may succeed if the same request is sent again. */
+function abortFailure(reason: AbortReason): AppError {
+	if (reason === "cancelled")
+		return { code: "cancelled", message: "DeepSeek request cancelled", retryable: false, details: null };
+	return {
+		code: "timeout",
+		message:
+			reason === "first_chunk"
+				? "DeepSeek sent no streamed chunk before the first-chunk timeout"
+				: "DeepSeek stream was idle longer than the stream-idle timeout",
+		retryable: true,
+		details: { timeoutKind: reason },
+	};
+}
+
+/** Plan section 5.3: abnormal finish reasons, plus a stream that closed without one. */
+function finishFailure(finishReason: Exclude<ModelFinishReason, "stop" | "tool_calls"> | null): AppError {
+	const details = { finishReason };
+	switch (finishReason) {
+		case "length":
+			return {
+				code: "output_truncated",
+				message: "DeepSeek response hit the output token limit",
+				retryable: false,
+				details,
+			};
+		case "content_filter":
+			return {
+				code: "content_filtered",
+				message: "DeepSeek response was stopped by the content filter",
+				retryable: false,
+				details,
+			};
+		case "insufficient_system_resource":
+			return {
+				code: "provider_overloaded",
+				message: "DeepSeek lacked system resources to finish the response",
+				retryable: true,
+				details,
+			};
+		case "aborted":
+			return { code: "transport_error", message: "DeepSeek aborted the response", retryable: true, details };
+		case null:
+			return {
+				code: "transport_error",
+				message: "DeepSeek stream ended without a finish reason",
+				retryable: true,
+				details,
+			};
+	}
+}
+
+/** Plan section 5.3: HTTP status mapping; a null status means the connection or stream failed. */
+function httpFailure(status: number | null): AppError {
+	const details = { httpStatus: status };
+	if (status === null)
+		return { code: "transport_error", message: "DeepSeek transport failed", retryable: true, details };
+	const message = `DeepSeek HTTP request failed (${status})`;
+	if (status === 400 || status === 422) return { code: "protocol_error", message, retryable: false, details };
+	if (status === 401 || status === 402) return { code: "config_error", message, retryable: false, details };
+	if (status === 503) return { code: "provider_overloaded", message, retryable: true, details };
+	return { code: "transport_error", message, retryable: status === 429 || status >= 500, details };
+}
+
 export class DeepSeekClient implements ModelClient {
 	private readonly client: OpenAI;
-	private readonly timeoutMs: number;
+	private readonly firstChunkTimeoutMs: number;
+	private readonly streamIdleTimeoutMs: number;
 
 	constructor(options: DeepSeekClientOptions) {
-		this.timeoutMs = options.requestTimeoutMs ?? MODEL_DEFAULTS.requestTimeoutMs;
-		if (
-			!options.apiKey?.trim() ||
-			!Number.isSafeInteger(this.timeoutMs) ||
-			this.timeoutMs <= 0 ||
-			this.timeoutMs > 2147483647
-		) {
-			throw new ModelRequestError({
-				code: "config_error",
-				message: "A nonempty API key and valid request timeout are required",
-				retryable: false,
-				details: null,
-			});
-		}
+		if (!options.apiKey?.trim()) configError("apiKey", "A nonempty API key is required");
+		this.firstChunkTimeoutMs = timeoutOption(
+			"firstChunkTimeoutMs",
+			options.firstChunkTimeoutMs ?? MODEL_DEFAULTS.firstChunkTimeoutMs,
+		);
+		this.streamIdleTimeoutMs = timeoutOption(
+			"streamIdleTimeoutMs",
+			options.streamIdleTimeoutMs ?? MODEL_DEFAULTS.streamIdleTimeoutMs,
+		);
 		this.client = new OpenAI({
 			apiKey: options.apiKey,
 			baseURL: options.baseURL ?? MODEL_DEFAULTS.baseURL,
@@ -54,27 +129,33 @@ export class DeepSeekClient implements ModelClient {
 		let toolCalls: ToolCall[] = [];
 		const pending = new Map<number, ToolCall>();
 		let timer: ReturnType<typeof setTimeout> | undefined;
-		let abortCode: "cancelled" | "timeout" | null = null;
+		let abortReason: AbortReason | null = null;
 		let ended = false;
-		const stop = (code: "cancelled" | "timeout") => {
+		const stop = (reason: AbortReason) => {
 			if (!controller.signal.aborted) {
-				abortCode = code;
+				abortReason = reason;
 				controller.abort();
 			}
 		};
+		// Only one transport timer runs at a time; it is paused while a chunk and its observers are processed.
+		const armTimer = (kind: TimeoutKind) => {
+			clearTimeout(timer);
+			timer = setTimeout(
+				() => stop(kind),
+				kind === "first_chunk" ? this.firstChunkTimeoutMs : this.streamIdleTimeoutMs,
+			);
+		};
+		const pauseTimer = () => {
+			clearTimeout(timer);
+			timer = undefined;
+		};
 		const onAbort = () => stop("cancelled");
 		const cleanup = () => {
-			clearTimeout(timer);
+			pauseTimer();
 			options.signal?.removeEventListener("abort", onAbort);
 		};
 		const checkAbort = () => {
-			if (abortCode !== null)
-				throw new ModelRequestError({
-					code: abortCode,
-					message: abortCode === "timeout" ? "DeepSeek request timed out" : "DeepSeek request cancelled",
-					retryable: false,
-					details: null,
-				});
+			if (abortReason !== null) throw new ModelRequestError(abortFailure(abortReason));
 		};
 		const snapshot = (): ModelResponse => ({
 			message: { messageId, role: "assistant", content, reasoningContent, toolCalls: [...toolCalls], createdAt },
@@ -130,13 +211,15 @@ export class DeepSeekClient implements ModelClient {
 			options.signal?.addEventListener("abort", onAbort, { once: true });
 			if (options.signal?.aborted) stop("cancelled");
 			checkAbort();
-			timer = setTimeout(() => stop("timeout"), this.timeoutMs);
+			armTimer("first_chunk");
+			// The SDK timeout only bounds the wait for response headers; our first-chunk timer covers the same span and beyond.
 			const stream = await this.client.chat.completions.create(body, {
 				signal: controller.signal,
-				timeout: this.timeoutMs,
+				timeout: this.firstChunkTimeoutMs,
 				maxRetries: 0,
 			});
 			for await (const raw of stream) {
+				pauseTimer();
 				checkAbort();
 				// Usage can be billed even when the accompanying choice is malformed.
 				const reported = parseDeepSeekUsage(
@@ -189,39 +272,21 @@ export class DeepSeekClient implements ModelClient {
 					if (finishReason !== null && finishReason !== chunk.finishReason) protocolError("Conflicting finish reasons");
 					finishReason = chunk.finishReason;
 				}
+				armTimer("stream_idle");
 			}
+			pauseTimer();
 			checkAbort();
-			if (finishReason === null) protocolError("Stream ended without a finish reason");
-			if (finishReason !== "stop" && finishReason !== "tool_calls") {
-				throw new ModelRequestError({
-					code: finishReason === "length" || finishReason === "content_filter" ? "protocol_error" : "transport_error",
-					message: "DeepSeek response did not complete normally",
-					retryable: false,
-					details: { finishReason },
-				});
-			}
+			if (finishReason !== "stop" && finishReason !== "tool_calls")
+				throw new ModelRequestError(finishFailure(finishReason));
 			if (finishReason === "stop" && pending.size) protocolError("Tool calls require a tool_calls finish reason");
 			if (finishReason === "tool_calls") {
 				if (!pending.size) protocolError("Missing completed tool calls");
 				const seen = new Set<string>();
 				const completed: ToolCall[] = [];
+				// Only structure is checked here; argumentsJson is passed through verbatim for the tool pipeline.
 				for (const [position, [index, call]] of [...pending.entries()].sort(([a], [b]) => a - b).entries()) {
-					if (
-						index !== position ||
-						!call.toolCallId ||
-						!call.toolName ||
-						!call.argumentsJson ||
-						seen.has(call.toolCallId)
-					)
+					if (index !== position || !call.toolCallId || !call.toolName || seen.has(call.toolCallId))
 						protocolError("Incomplete or duplicate tool call");
-					let args: unknown;
-					try {
-						args = JSON.parse(call.argumentsJson);
-					} catch {
-						protocolError("Tool arguments are not complete JSON");
-					}
-					if (typeof args !== "object" || args === null || Array.isArray(args))
-						protocolError("Tool arguments must be a JSON object");
 					seen.add(call.toolCallId);
 					completed.push(call);
 				}
@@ -235,25 +300,10 @@ export class DeepSeekClient implements ModelClient {
 			cleanup();
 			toolCalls = [];
 			let failure: AppError;
-			if (abortCode !== null)
-				failure = {
-					code: abortCode,
-					message: abortCode === "timeout" ? "DeepSeek request timed out" : "DeepSeek request cancelled",
-					retryable: false,
-					details: null,
-				};
+			if (abortReason !== null) failure = abortFailure(abortReason);
 			else if (error instanceof ModelRequestError) failure = error;
-			else if (error instanceof APIConnectionTimeoutError)
-				failure = { code: "timeout", message: "DeepSeek request timed out", retryable: false, details: null };
-			else {
-				const status = error instanceof APIError ? (error.status ?? null) : null;
-				failure = {
-					code: "transport_error",
-					message: status === null ? "DeepSeek transport failed" : `DeepSeek HTTP request failed (${status})`,
-					retryable: status === null || status === 429 || status >= 500,
-					details: { httpStatus: status },
-				};
-			}
+			else if (error instanceof APIConnectionTimeoutError) failure = abortFailure("first_chunk");
+			else failure = httpFailure(error instanceof APIError ? (error.status ?? null) : null);
 			if (!ended) {
 				try {
 					await end();

@@ -187,9 +187,14 @@ describe("DeepSeek client streaming", () => {
 		expect(result.finishReason).toBe("stop");
 	});
 
-	it.each(["length", "content_filter", "insufficient_system_resource", "aborted"])(
-		"preserves %s with partial text but no executable calls",
-		async (finish) => {
+	it.each([
+		["length", "output_truncated", false],
+		["content_filter", "content_filtered", false],
+		["insufficient_system_resource", "provider_overloaded", true],
+		["aborted", "transport_error", true],
+	] as const)(
+		"maps %s to %s (retryable=%s) with partial text but no executable calls",
+		async (finish, code, retryable) => {
 			const task = new DeepSeekClient({
 				apiKey: "fake",
 				fetch: async () =>
@@ -203,6 +208,9 @@ describe("DeepSeek client streaming", () => {
 					]),
 			}).generate(request);
 			await expect(task).rejects.toMatchObject({
+				code,
+				retryable,
+				details: { finishReason: finish },
 				partial: {
 					finishReason: finish,
 					message: { content: "部分答案", reasoningContent: "思考", toolCalls: [] },
@@ -215,17 +223,13 @@ describe("DeepSeek client streaming", () => {
 	it.each([
 		["empty choice", { choices: [] }],
 		["unknown finish", chunk({}, "invented")],
-		["missing terminal", chunk({ content: "unfinished" })],
 		["missing name", chunk({ tool_calls: [{ index: 0, id: "a", function: { arguments: "{}" } }] }, "tool_calls")],
 		["missing ID", chunk({ tool_calls: [{ index: 0, function: { name: "read", arguments: "{}" } }] }, "tool_calls")],
 		[
-			"invalid JSON",
-			chunk({ tool_calls: [{ index: 0, id: "a", function: { name: "read", arguments: "{" } }] }, "tool_calls"),
+			"non-contiguous index",
+			chunk({ tool_calls: [{ index: 1, id: "a", function: { name: "read", arguments: "{}" } }] }, "tool_calls"),
 		],
-		[
-			"array arguments",
-			chunk({ tool_calls: [{ index: 0, id: "a", function: { name: "read", arguments: "[]" } }] }, "tool_calls"),
-		],
+		["tool_calls without calls", chunk({ content: "none" }, "tool_calls")],
 		[
 			"duplicate IDs",
 			chunk(
@@ -256,8 +260,65 @@ describe("DeepSeek client streaming", () => {
 				events.push(event);
 			},
 		});
-		await expect(task).rejects.toMatchObject({ code: "protocol_error", partial: { message: { toolCalls: [] } } });
+		await expect(task).rejects.toMatchObject({
+			code: "protocol_error",
+			retryable: false,
+			partial: { message: { toolCalls: [] } },
+		});
 		expect(events.filter((event) => event.type === "model_end")).toHaveLength(1);
+	});
+
+	it("rejects content after the terminal chunk as a protocol error", async () => {
+		await expect(
+			new DeepSeekClient({
+				apiKey: "fake",
+				fetch: async () => response([chunk({}, "stop"), chunk({ content: "late" })]),
+			}).generate(request),
+		).rejects.toMatchObject({ code: "protocol_error", retryable: false });
+	});
+
+	it("reports a stream that closes without a finish reason as a retryable transport error", async () => {
+		await expect(
+			new DeepSeekClient({ apiKey: "fake", fetch: async () => response([chunk({ content: "unfinished" })]) }).generate(
+				request,
+			),
+		).rejects.toMatchObject({
+			code: "transport_error",
+			retryable: true,
+			details: { finishReason: null },
+			partial: { message: { content: "unfinished", toolCalls: [] } },
+		});
+	});
+
+	it.each(["", "{", "[]", "null", '"text"'])(
+		"returns structurally complete calls with raw arguments %j for the tool pipeline to validate",
+		async (argumentsJson) => {
+			const result = await new DeepSeekClient({
+				apiKey: "fake",
+				fetch: async () =>
+					response([
+						chunk(
+							{
+								tool_calls: [
+									{ index: 0, id: "a", type: "function", function: { name: "read", arguments: argumentsJson } },
+								],
+							},
+							"tool_calls",
+						),
+					]),
+			}).generate(request);
+			expect(result.finishReason).toBe("tool_calls");
+			expect(result.message.toolCalls).toEqual([{ toolCallId: "a", toolName: "read", argumentsJson }]);
+		},
+	);
+
+	it("returns a call whose arguments never arrived as an empty string", async () => {
+		const result = await new DeepSeekClient({
+			apiKey: "fake",
+			fetch: async () =>
+				response([chunk({ tool_calls: [{ index: 0, id: "a", function: { name: "read" } }] }, "tool_calls")]),
+		}).generate(request);
+		expect(result.message.toolCalls).toEqual([{ toolCallId: "a", toolName: "read", argumentsJson: "" }]);
 	});
 
 	it("rejects a conflicting ID on an existing tool index", async () => {
@@ -281,7 +342,7 @@ describe("DeepSeek client streaming", () => {
 				// @ts-expect-error Runtime boundary for untyped callers.
 				model: "invalid",
 			}),
-		).rejects.toMatchObject({ code: "protocol_error" });
+		).rejects.toMatchObject({ code: "config_error", retryable: false, details: { field: "model" } });
 		expect(fetch).not.toHaveBeenCalled();
 	});
 });
@@ -310,17 +371,20 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 	});
 
 	it.each(["model_delta", "model_end"] as const)(
-		"does not hang on an unresolved %s observer after the deadline",
+		"does not count a blocked %s observer as stream idleness, and cancellation still releases it",
 		async (blockedType) => {
 			vi.useFakeTimers();
+			const controller = new AbortController();
 			let settled = false;
 			const client = new DeepSeekClient({
 				apiKey: "fake",
-				requestTimeoutMs: 50,
+				firstChunkTimeoutMs: 50,
+				streamIdleTimeoutMs: 50,
 				fetch: async () => response([chunk({ content: "prefix" }), chunk({}, "stop")]),
 			});
 			const result = client
 				.generate(request, {
+					signal: controller.signal,
 					onEvent: (event) => {
 						if (event.type === blockedType) return new Promise<void>(() => {});
 					},
@@ -329,10 +393,13 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 					settled = true;
 					return error;
 				});
-			await vi.advanceTimersByTimeAsync(51);
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(settled).toBe(false);
+			controller.abort();
+			await vi.advanceTimersByTimeAsync(0);
 			expect(settled).toBe(true);
 			expect(await result).toMatchObject({
-				code: "timeout",
+				code: "cancelled",
 				partial: { message: { content: "prefix", toolCalls: [] } },
 			});
 			expect(vi.getTimerCount()).toBe(0);
@@ -364,7 +431,7 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 		expect(fetch).not.toHaveBeenCalled();
 	});
 
-	it("aborts a pending fetch on the deadline and clears all timers", async () => {
+	it("aborts a pending fetch on the first-chunk timeout and clears all timers", async () => {
 		vi.useFakeTimers();
 		let aborted = false;
 		const fetch = vi.fn<typeof globalThis.fetch>(
@@ -380,17 +447,42 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 					);
 				}),
 		);
-		const result = new DeepSeekClient({ apiKey: "fake", fetch, requestTimeoutMs: 50 })
+		const result = new DeepSeekClient({ apiKey: "fake", fetch, firstChunkTimeoutMs: 50, streamIdleTimeoutMs: 1000 })
 			.generate(request)
 			.catch((error) => error);
 		await vi.advanceTimersByTimeAsync(51);
-		expect(await result).toMatchObject({ code: "timeout" });
+		expect(await result).toMatchObject({
+			code: "timeout",
+			retryable: true,
+			details: { timeoutKind: "first_chunk" },
+		});
 		expect(aborted).toBe(true);
 		expect(fetch).toHaveBeenCalledTimes(1);
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it("keeps the deadline active after response headers and cancels a stalled body", async () => {
+	it("keeps the first-chunk timeout active after response headers until a chunk arrives", async () => {
+		vi.useFakeTimers();
+		let cancelled = false;
+		const fetch: typeof globalThis.fetch = async () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					cancel() {
+						cancelled = true;
+					},
+				}),
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		const result = new DeepSeekClient({ apiKey: "fake", fetch, firstChunkTimeoutMs: 50, streamIdleTimeoutMs: 1000 })
+			.generate(request)
+			.catch((error) => error);
+		await vi.advanceTimersByTimeAsync(51);
+		expect(await result).toMatchObject({ code: "timeout", details: { timeoutKind: "first_chunk" } });
+		expect(cancelled).toBe(true);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("cancels a body that stalls after a visible prefix on the stream-idle timeout", async () => {
 		vi.useFakeTimers();
 		let cancelled = false;
 		const events: ModelEvent[] = [];
@@ -406,7 +498,7 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 				}),
 				{ headers: { "Content-Type": "text/event-stream" } },
 			);
-		const result = new DeepSeekClient({ apiKey: "fake", fetch, requestTimeoutMs: 50 })
+		const result = new DeepSeekClient({ apiKey: "fake", fetch, firstChunkTimeoutMs: 1000, streamIdleTimeoutMs: 50 })
 			.generate(request, {
 				onEvent: (event) => {
 					events.push(event);
@@ -414,10 +506,76 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 			})
 			.catch((error) => error);
 		await vi.advanceTimersByTimeAsync(51);
-		expect(await result).toMatchObject({ code: "timeout", partial: { message: { content: "前缀" } } });
+		expect(await result).toMatchObject({
+			code: "timeout",
+			retryable: true,
+			details: { timeoutKind: "stream_idle" },
+			partial: { message: { content: "前缀" } },
+		});
 		expect(cancelled).toBe(true);
+		expect(events.filter((event) => event.type === "model_delta")).toHaveLength(1);
 		expect(events.filter((event) => event.type === "model_end")).toHaveLength(1);
 		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("completes a stream whose total duration exceeds both timeouts while chunks keep arriving", async () => {
+		vi.useFakeTimers();
+		const encoder = new TextEncoder();
+		const frames = [
+			...Array.from({ length: 10 }, (_, index) => `data: ${JSON.stringify(chunk({ content: String(index) }))}\n\n`),
+			`data: ${JSON.stringify(chunk({}, "stop"))}\n\ndata: [DONE]\n\n`,
+		];
+		let sent = 0;
+		const fetch: typeof globalThis.fetch = async () =>
+			new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						async pull(controller) {
+							await new Promise((resolve) => setTimeout(resolve, 40));
+							if (sent < frames.length) controller.enqueue(encoder.encode(frames[sent++]));
+							else controller.close();
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+				{ headers: { "Content-Type": "text/event-stream" } },
+			);
+		const result = new DeepSeekClient({ apiKey: "fake", fetch, firstChunkTimeoutMs: 50, streamIdleTimeoutMs: 50 })
+			.generate(request)
+			.catch((error) => error);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(await result).toMatchObject({ finishReason: "stop", message: { content: "0123456789" } });
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("does not count slow observer callbacks against the stream-idle timeout", async () => {
+		vi.useFakeTimers();
+		const result = new DeepSeekClient({
+			apiKey: "fake",
+			firstChunkTimeoutMs: 50,
+			streamIdleTimeoutMs: 50,
+			fetch: async () => response([chunk({ content: "a" }), chunk({ content: "b" }), chunk({}, "stop")]),
+		})
+			.generate(request, {
+				onEvent: (event) => {
+					if (event.type === "model_delta") return new Promise<void>((resolve) => setTimeout(resolve, 200));
+				},
+			})
+			.catch((error) => error);
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(await result).toMatchObject({ finishReason: "stop", message: { content: "ab" } });
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it.each([
+		["firstChunkTimeoutMs", 0],
+		["firstChunkTimeoutMs", 1.5],
+		["streamIdleTimeoutMs", -1],
+		["streamIdleTimeoutMs", 2147483648],
+	] as const)("rejects invalid %s=%s as a configuration error", (field, value) => {
+		expect(() => new DeepSeekClient({ apiKey: "fake", [field]: value })).toThrow(
+			expect.objectContaining({ code: "config_error", details: { field } }),
+		);
 	});
 
 	it("stops further deltas when the user cancels during a callback", async () => {
@@ -438,9 +596,20 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 		expect(fetch).toHaveBeenCalledTimes(1);
 	});
 
-	it.each([400, 401, 402, 422, 429, 500, 502, 503, 504])(
-		"returns HTTP %s without retrying or leaking credentials",
-		async (status) => {
+	it.each([
+		[400, "protocol_error", false],
+		[422, "protocol_error", false],
+		[401, "config_error", false],
+		[402, "config_error", false],
+		[404, "transport_error", false],
+		[429, "transport_error", true],
+		[500, "transport_error", true],
+		[502, "transport_error", true],
+		[503, "provider_overloaded", true],
+		[504, "transport_error", true],
+	] as const)(
+		"maps HTTP %s to %s (retryable=%s) without retrying or leaking credentials",
+		async (status, code, retryable) => {
 			const fetch = vi.fn<typeof globalThis.fetch>(
 				async () =>
 					new Response(JSON.stringify({ error: { message: "secret-test-key", type: "test" } }), {
@@ -452,7 +621,7 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 				.generate(request)
 				.catch((error) => error);
 			expect(error).toBeInstanceOf(ModelRequestError);
-			expect(error).toMatchObject({ code: "transport_error", details: { httpStatus: status } });
+			expect(error).toMatchObject({ code, retryable, details: { httpStatus: status } });
 			expect(JSON.stringify(error)).not.toContain("secret-test-key");
 			expect(error instanceof Error ? error.message : "").not.toContain("secret-test-key");
 			expect(fetch).toHaveBeenCalledTimes(1);
@@ -464,7 +633,11 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 			throw new Error("secret-test-key");
 		});
 		const task = new DeepSeekClient({ apiKey: "secret-test-key", fetch }).generate(request);
-		await expect(task).rejects.toMatchObject({ code: "transport_error" });
+		await expect(task).rejects.toMatchObject({
+			code: "transport_error",
+			retryable: true,
+			details: { httpStatus: null },
+		});
 		await expect(task).rejects.not.toThrow("secret-test-key");
 		expect(fetch).toHaveBeenCalledTimes(1);
 	});
@@ -491,6 +664,7 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 		);
 		await expect(new DeepSeekClient({ apiKey: "fake", fetch }).generate(request)).rejects.toMatchObject({
 			code: "transport_error",
+			retryable: true,
 			partial: { message: { content: "已显示", toolCalls: [] } },
 		});
 		expect(fetch).toHaveBeenCalledTimes(1);

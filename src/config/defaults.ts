@@ -9,8 +9,12 @@ export interface ModelConfig {
 	readonly baseURL: string;
 	readonly model: DeepSeekModel;
 	readonly contextWindow: number;
-	readonly maxOutputTokens: number;
-	readonly requestTimeoutMs: number;
+	/** null uses the official default for the request's thinking mode; see defaultMaxOutputTokens. */
+	readonly maxOutputTokens: number | null;
+	/** Longest wait from sending the request until the first streamed chunk arrives. */
+	readonly firstChunkTimeoutMs: number;
+	/** Longest gap between two consecutive streamed chunks. */
+	readonly streamIdleTimeoutMs: number;
 	readonly maxRetries: number;
 	readonly retryBaseDelayMs: number;
 	readonly retryMaxDelayMs: number;
@@ -47,12 +51,25 @@ export type ConfigEnvironment = Readonly<Record<string, string | undefined>>;
 // Directory name only; no home resolution or filesystem access happens in F0.
 export const DEFAULT_STATE_DIRECTORY_NAME = ".fishcode";
 
+/** Official max_tokens upper bound for DeepSeek Chat Completions (checked 2026-10-29). */
+export const MAX_OUTPUT_TOKENS_LIMIT = 393216;
+
+/** Largest delay accepted by Node.js timers. */
+export const MAX_TIMEOUT_MS = 2147483647;
+
+/** Official max_tokens defaults per mode (checked 2026-10-29): 8K without thinking, 64K with thinking, 128K at max effort. */
+export function defaultMaxOutputTokens(thinking: ThinkingMode, reasoningEffort: ReasoningEffort): number {
+	if (thinking === "disabled") return 8192;
+	return reasoningEffort === "max" ? 131072 : 65536;
+}
+
 // API key and context window deliberately have no default values.
 export const MODEL_DEFAULTS = {
 	baseURL: "https://api.deepseek.com",
 	model: "deepseek-flash",
-	maxOutputTokens: 8192,
-	requestTimeoutMs: 120000,
+	maxOutputTokens: null,
+	firstChunkTimeoutMs: 120000,
+	streamIdleTimeoutMs: 60000,
 	maxRetries: 0,
 	retryBaseDelayMs: 1000,
 	retryMaxDelayMs: 10000,

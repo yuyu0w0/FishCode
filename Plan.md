@@ -337,6 +337,8 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 | HTTP | 429 | transport_error | true | httpStatus | model_error |
 | HTTP | 500 | transport_error | true | httpStatus | model_error |
 | HTTP | 503 | provider_overloaded | true | httpStatus | model_error |
+| HTTP | 其他 4xx（如 404） | transport_error | false | httpStatus | model_error |
+| HTTP | 其他 5xx（如 502、504） | transport_error | true | httpStatus | model_error |
 | 网络 | 连接失败、流读取中断 | transport_error | true | httpStatus=null | model_error |
 | 超时 | 首字超时 | timeout | true | timeoutKind=first_chunk | model_error |
 | 超时 | 流空闲超时 | timeout | true | timeoutKind=stream_idle | model_error |
@@ -406,35 +408,36 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 **M1-R1：按官方文档修改输出上限默认值**
 
-- [ ] 在 defaults.ts 将 maxOutputTokens 改为可选覆盖值，新增按 thinking/reasoningEffort 返回官方默认值的纯函数：disabled 8192、low/high 65536、max 131072。
-- [ ] 适配器在请求未指定 maxOutputTokens 时使用该函数结果映射为 max_tokens；显式值校验为 1—393216 的整数，越界以 config_error 拒绝且不发请求。
-- [ ] 摘要请求（purpose=summary、thinking 强制关闭）使用调用方传入的 summaryMaxOutputTokens，不套用思考模式默认值。
-- [ ] 测试覆盖四种思考状态的默认 max_tokens、显式覆盖、0 与 393217 被拒绝；同步 README 与 .env.example 说明。
+- [x] 在 defaults.ts 将 maxOutputTokens 改为可选覆盖值，新增按 thinking/reasoningEffort 返回官方默认值的纯函数：disabled 8192、low/high 65536、max 131072。
+- [x] 适配器在请求未指定 maxOutputTokens 时使用该函数结果映射为 max_tokens；显式值校验为 1—393216 的整数，越界以 config_error 拒绝且不发请求。
+- [x] 摘要请求（purpose=summary、thinking 强制关闭）使用调用方传入的 summaryMaxOutputTokens，不套用思考模式默认值。
+- [x] 测试覆盖四种思考状态的默认 max_tokens、显式覆盖、0 与 393217 被拒绝；同步 README 与 .env.example 说明。
 
 **M1-R2：拆分首字超时与流空闲超时**
 
-- [ ] 以 firstChunkTimeoutMs、streamIdleTimeoutMs 替换 requestTimeoutMs（DeepSeekClientOptions 与 ModelConfig 同步），校验为正的安全整数且不超过 2147483647。
-- [ ] 首字计时器在发起请求前启动，收到第一个流式分片时清除并启动空闲计时器；之后每收到一个分片重置空闲计时器。等待增量回调的时间不计入空闲间隔，回调完成后再恢复计时。
-- [ ] 两种超时都通过 AbortController 真正中止传输，错误为 code=timeout、details.timeoutKind 分别为 first_chunk / stream_idle；不设置覆盖整个流的总时长计时器。
-- [ ] SDK 的 timeout 选项只作为建连保底，取值与 firstChunkTimeoutMs 一致，超时同样映射为 timeoutKind=first_chunk；不再保留两套语义不同的超时。
-- [ ] 测试（测试框架假时钟）：总时长超过 120s 但分片持续到达的流正常完成；首个分片迟迟不到触发首字超时；中途静默超过空闲阈值触发空闲超时；所有路径清理计时器与监听器；超时后无后续有效增量。
+- [x] 以 firstChunkTimeoutMs、streamIdleTimeoutMs 替换 requestTimeoutMs（DeepSeekClientOptions 与 ModelConfig 同步），校验为正的安全整数且不超过 2147483647。
+- [x] 首字计时器在发起请求前启动，收到第一个流式分片时清除并启动空闲计时器；之后每收到一个分片重置空闲计时器。等待增量回调的时间不计入空闲间隔，回调完成后再恢复计时。因此阻塞不返回的观察者不会触发超时，只能由用户取消释放；观察者隔离由 M4-E 的事件发布器负责。
+- [x] 两种超时都通过 AbortController 真正中止传输，错误为 code=timeout、details.timeoutKind 分别为 first_chunk / stream_idle；不设置覆盖整个流的总时长计时器。
+- [x] SDK 的 timeout 选项只作为建连保底，取值与 firstChunkTimeoutMs 一致，超时同样映射为 timeoutKind=first_chunk；不再保留两套语义不同的超时。
+- [x] 测试（测试框架假时钟）：总时长超过 120s 但分片持续到达的流正常完成；首个分片迟迟不到触发首字超时；中途静默超过空闲阈值触发空闲超时；所有路径清理计时器与监听器；超时后无后续有效增量。
 
 **M1-R3：工具参数 JSON 交由模块二处理**
 
-- [ ] 客户端移除对 argumentsJson 的 JSON.parse 与对象类型检查；只校验结构：finish_reason=tool_calls、index 从 0 连续、toolCallId 与 toolName 非空、ID 不重复、参数增量均为字符串。
-- [ ] argumentsJson 原样返回，允许为空字符串或非法 JSON；部分输出与失败响应中仍不暴露可执行调用。
-- [ ] 修改原有“非法参数 JSON 被拒绝”的测试为“原样返回”，并保留重复 ID、缺失字段、截断与中断不得进入执行阶段的测试。
+- [x] 客户端移除对 argumentsJson 的 JSON.parse 与对象类型检查；只校验结构：finish_reason=tool_calls、index 从 0 连续、toolCallId 与 toolName 非空、ID 不重复、参数增量均为字符串。
+- [x] argumentsJson 原样返回，允许为空字符串或非法 JSON；部分输出与失败响应中仍不暴露可执行调用。
+- [x] 修改原有“非法参数 JSON 被拒绝”的测试为“原样返回”，并保留重复 ID、缺失字段、截断与中断不得进入执行阶段的测试。
 
 **M1-R4：按错误映射表分类**
 
-- [ ] 在 src/shared/errors.ts 新增 output_truncated、content_filtered、provider_overloaded。
-- [ ] 客户端与适配器按第 5.3 节“模型请求”表映射 ErrorCode、retryable 与 details，本地参数非法改为 config_error。
-- [ ] 为表中每一行写一条测试，断言 code、retryable、details 与无自动重发；部分输出保留在 ModelRequestError.partial。
+- [x] 在 src/shared/errors.ts 新增 output_truncated、content_filtered、provider_overloaded。
+- [x] 客户端与适配器按第 5.3 节“模型请求”表映射 ErrorCode、retryable 与 details，本地参数非法改为 config_error。
+- [x] 为表中每一行写一条测试，断言 code、retryable、details 与无自动重发；部分输出保留在 ModelRequestError.partial。
 
 **M1-R5：修订验收**
 
-- [ ] 运行模块一指定测试与 npm run check，检查完整输出；对照第 6.3 节逐项确认后在 Progress.md 记录结果。不调用真实模型，不提交 Git。
-- [ ] 经用户显式同意后，执行一次真实冒烟测试（tools + thinking=high 两轮），在 Progress.md 记录 finish_reason、用量、耗时与消耗。
+- [x] 运行模块一指定测试与 npm run check，检查完整输出；对照第 6.3 节逐项确认后在 Progress.md 记录结果。不调用真实模型，不提交 Git。
+- [x] 经用户显式同意后，执行一次真实冒烟测试（tools + thinking=high 两轮），在 Progress.md 记录 finish_reason、用量、耗时与消耗。
+- [x] 核查真实请求开启思考后未返回 reasoning_content 的原因（用 DEEPSEEK_SMOKE_DEBUG=1 诊断），确认思考增量能实际展示。
 
 ### 6.3 验收标准
 
