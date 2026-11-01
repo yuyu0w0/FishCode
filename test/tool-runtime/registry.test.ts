@@ -114,4 +114,29 @@ describe("ToolRegistry", () => {
 			registry.register({ ...readTool(), toolName: "search" }),
 		).toThrow(expect.objectContaining({ code: "config_error" }));
 	});
+	it("rejects a non-object root schema because such a tool could never be called", () => {
+		const registry = new ToolRegistry();
+		for (const parametersSchema of [
+			Type.String(),
+			Type.Array(Type.String()),
+			Type.Union([Type.Object({}), Type.Null()]),
+		]) {
+			expect(() =>
+				registry.register({
+					toolName: "read",
+					description: "非法根类型",
+					parametersSchema,
+					executionMode: "parallel",
+					execute: async () => ({
+						status: "success",
+						sideEffectStatus: "none",
+						content: "",
+						details: null,
+						error: null,
+					}),
+				}),
+			).toThrow(expect.objectContaining({ code: "config_error", retryable: false }));
+		}
+		expect(registry.get("read")).toBeUndefined();
+	});
 });

@@ -35,6 +35,8 @@ export interface ToolDefinition<Parameters extends TSchema = TSchema> {
 	readonly description: string;
 	readonly parametersSchema: Parameters;
 	readonly executionMode: ExecutionMode;
+	/** 声明工具没有任何副作用；执行异常时据此记录 sideEffectStatus=none，而不是 unknown。 */
+	readonly readOnly?: boolean;
 	/** Runtime-only function; the pipeline wraps its output as a complete ToolResult. */
 	readonly execute: (arguments_: Static<Parameters>, context: ToolExecutionContext) => Promise<ToolExecutionOutput>;
 }

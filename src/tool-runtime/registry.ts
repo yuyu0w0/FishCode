@@ -14,6 +14,7 @@ export interface ToolValidationIssue {
 /** 用闭包保留 Schema 与执行参数的类型关联，Map 边界只接收待校验的 unknown。 */
 export interface RegisteredTool extends ToolDeclaration {
 	readonly executionMode: ExecutionMode;
+	readonly readOnly: boolean;
 	readonly validate: (arguments_: unknown) => readonly ToolValidationIssue[];
 	readonly execute: (arguments_: unknown, context: ToolExecutionContext) => Promise<ToolExecutionOutput>;
 }
@@ -30,15 +31,27 @@ export class ToolRegistryError extends Error implements AppError {
 	}
 }
 
+/** 参数未通过校验就进入 execute：此时工具尚未启动，不存在副作用。 */
+export class UnvalidatedArgumentsError extends Error {
+	constructor(toolName: string) {
+		super(`工具 ${toolName} 收到未经校验的参数`);
+		this.name = "UnvalidatedArgumentsError";
+	}
+}
+
 export class ToolRegistry {
 	private readonly tools = new Map<string, RegisteredTool>();
 
 	register<Parameters extends TSchema>(definition: ToolDefinition<Parameters>): void {
-		const { toolName, description, executionMode, execute } = definition;
+		const { toolName, description, executionMode, execute, readOnly = false } = definition;
 		if (!["read", "bash", "edit", "write"].includes(toolName)) {
 			throw new ToolRegistryError(`不支持的工具名称：${toolName}`, toolName);
 		}
 		if (this.tools.has(toolName)) throw new ToolRegistryError(`工具名称重复：${toolName}`, toolName);
+		// 模型函数声明与调用管线都只接受对象参数，其他根类型的工具永远无法被成功调用。
+		if ((definition.parametersSchema as { readonly type?: unknown }).type !== "object") {
+			throw new ToolRegistryError(`工具 ${toolName} 的参数 Schema 根类型必须是 object`, toolName);
+		}
 		try {
 			const schema = structuredClone(definition.parametersSchema);
 			const validator = Compile<Parameters>(schema);
@@ -48,6 +61,7 @@ export class ToolRegistry {
 					toolName,
 					description,
 					executionMode,
+					readOnly,
 					get parametersSchema() {
 						return structuredClone(schema);
 					},
@@ -60,7 +74,7 @@ export class ToolRegistry {
 									message,
 								})),
 					execute: async (arguments_: unknown, context: ToolExecutionContext) => {
-						if (!validator.Check(arguments_)) throw new Error(`工具 ${toolName} 收到未经校验的参数`);
+						if (!validator.Check(arguments_)) throw new UnvalidatedArgumentsError(toolName);
 						return execute(arguments_, context);
 					},
 				}),

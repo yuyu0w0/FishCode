@@ -302,6 +302,59 @@ describe("unified tool execution", () => {
 		expect(executedPaths).toEqual(["a.ts"]);
 	});
 
+	it.each([
+		[
+			"success 却带 error",
+			{ ...success, error: { code: "tool_error", message: "失败", retryable: false, details: null } },
+		],
+		["error 却没有 error", { ...success, status: "error", content: "失败了" }],
+		["cancelled 却没有 error", { ...success, status: "cancelled" }],
+	] as const)(
+		"downgrades a self-contradictory tool result (%s) to unknown instead of trusting it",
+		async (_name, output) => {
+			const { registry, call, context } = runtime(async () => output);
+			const result = await runToolCall(registry, call, context);
+			expect(result).toMatchObject({
+				status: "unknown",
+				sideEffectStatus: "unknown",
+				error: { code: "tool_error", details: { stage: "execute", reportedStatus: output.status } },
+			});
+			expect(result.startedAt).not.toBeNull();
+		},
+	);
+
+	it("treats an exception from a read-only tool as an ordinary failure without side effects", async () => {
+		const registry = new ToolRegistry();
+		registry.register({
+			toolName: "read",
+			description: "读取文件",
+			parametersSchema: schema,
+			executionMode: "parallel",
+			readOnly: true,
+			execute: async () => {
+				throw new Error("磁盘读取失败");
+			},
+		});
+		const { call, context } = runtime();
+		const result = await runToolCall(registry, call, context);
+		expect(result).toMatchObject({ status: "error", sideEffectStatus: "none", error: { code: "tool_error" } });
+		expect(result.content).toContain("磁盘读取失败");
+		expect(result.startedAt).not.toBeNull();
+	});
+
+	it("reports unvalidated arguments as a pre-start failure with no side effects", async () => {
+		const { registry, context, executedPaths } = runtime();
+		const tool = registry.get("read");
+		if (!tool) throw new Error("read 未注册");
+		const result = await executePreparedToolCall(
+			{ ok: true, tool, call: { toolCallId: "call-x", toolName: "read", arguments: { path: 1 } } },
+			context,
+		);
+		expect(result).toMatchObject({ status: "error", sideEffectStatus: "none", startedAt: null });
+		expect(result.error?.details).toMatchObject({ stage: "validation" });
+		expect(executedPaths).toEqual([]);
+	});
+
 	it("carries the real successful write result when an after hook throws", async () => {
 		const { registry, call, context, executedPaths } = runtime(async () => ({
 			...success,

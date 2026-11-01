@@ -268,7 +268,7 @@ FishCode/
 | Message | messageId、role、content、reasoningContent、toolCalls、toolCallId、createdAt |
 | ToolCall | toolCallId、toolName、argumentsJson |
 | TokenUsage | inputTokens、outputTokens、totalTokens、cacheHitTokens、cacheMissTokens |
-| ToolDefinition | toolName、description、parametersSchema、executionMode、execute |
+| ToolDefinition | toolName、description、parametersSchema、executionMode、readOnly（可选，默认 false）、execute |
 | PreparedToolCall | toolCallId、toolName、arguments |
 | ToolExecutionContext | sessionId、runId、workspaceRoot、signal |
 | ToolResult | toolCallId、toolName、status、sideEffectStatus、content、details、error、startedAt、finishedAt |
@@ -312,6 +312,7 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 - ToolResult.status 与 sideEffectStatus 分别表达执行结果和真实副作用；失败或取消不等于没有修改。
 - RunResult.stopReason、modelFinishReason 和命令结果分别记录；model_stop 不表示业务验证通过。
 - ToolDefinition.execute 与 ToolExecutionContext.signal 只用于内存运行时，不进入模型声明或会话序列化。
+- ToolDefinition.readOnly 为可选声明，表示工具在任何情况下都不产生副作用；只有 read 声明为 true，bash、edit、write 不声明。该字段仅供调用管线在工具抛出未报告的异常时判定 sideEffectStatus，不进入模型声明。
 - seq 由事件发布入口统一分配。
 - 共享类型不依赖 SDK 响应类型；扩展数据使用 unknown 或可序列化 JSON 类型，不使用 any。运行时边界校验留在对应模块实现。
 
@@ -354,6 +355,9 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 |---|---|---|---|---|
 | 调用管线 | 未知工具、非法 JSON、Schema 不符、beforeToolCall 拒绝 | tool_error | ToolResult status=error、sideEffectStatus=none，执行次数 0，Run 继续 | — |
 | 工具执行 | 普通失败（如 bash 退出码非零） | tool_error | ToolResult status=error，保留证据，Run 继续 | — |
+| 工具执行 | 参数未经校验即进入 execute（工具未启动） | tool_error | ToolResult status=error、sideEffectStatus=none，startedAt=null，Run 继续 | — |
+| 工具执行 | 声明 readOnly 的工具抛出未报告结果的异常 | tool_error | ToolResult status=error、sideEffectStatus=none，Run 继续 | — |
+| 工具执行 | 未声明 readOnly 的工具抛出未报告结果的异常，或返回的 status 与 error 自相矛盾（success 带 error，非 success 无 error） | tool_error | ToolResult status=unknown、sideEffectStatus=unknown | tool_effect_unknown |
 | 工具执行 | 取消或超时后副作用不明 | tool_error | ToolResult status=unknown、sideEffectStatus=unknown | tool_effect_unknown |
 | 运行限制 | 超过 maxTurns / maxToolCalls / maxDurationMs | — | 未执行调用补齐 not_started 结果 | max_turns / max_tool_calls / max_duration |
 | 上下文 | 必要内容超预算、摘要无法覆盖目标前缀 | context_error | 保留原 checkpoint | context_error |
@@ -465,11 +469,14 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 - [x] 测试注册、重复名称拒绝、未知工具以及模型声明导出。
 - [x] 注册时编译 TypeBox schema；声明只导出模型需要的信息，不包含执行函数。
+- [x] 参数 Schema 根类型必须是 object，否则注册失败（config_error）；否则工具永远无法被成功调用。
 - [x] prepare-call 是唯一解析 argumentsJson 的位置：空字符串、非法 JSON、非对象 JSON 均生成 tool_error 结果，content 向模型说明错误以便修正。
 - [x] JSON.parse 后严格校验，不默认将字符串数字等偷偷转换为合法参数。
 - [x] 执行前调用 beforeToolCall，允许拒绝；实际执行后调用 afterToolCall。
 - [x] 校验失败、工具异常和钩子异常按第 5.3 节统一分类；后置钩子错误保留真实执行事实。
 - [x] ToolResult 区分模型可读内容和日志详情；错误不能仅写一句文本却仍标记成功。
+- [x] 管线校验工具返回值：status=success 当且仅当 error=null，自相矛盾的结果降级为 unknown/unknown，不被采信。
+- [x] ToolDefinition 增加可选 readOnly：声明只读的工具抛出异常记为 error/none；未声明的工具保守记为 unknown/unknown。参数未经校验即进入 execute 记为 error/none（工具未启动）。
 
 **验收 M2-A：** 未注册工具、空参数、非法 JSON、缺少字段和被拒绝调用的执行次数为 0，且均产生 status=error、sideEffectStatus=none 的结果；合法工具定义可在不使用 any 的情况下注册并调用；模型声明可序列化。
 
@@ -509,13 +516,14 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 **创建文件：** src/tools/read.ts；test/tools/read.test.ts。
 
-- [ ] TypeBox 参数为 path、可选 offset（1 起始正整数）、limit（正整数）。
+- [ ] 定义中声明 `readOnly: true`（read 不修改任何文件），使读取异常（权限、IO 错误）记为 error/none，不触发 tool_effect_unknown 而终止 Run；bash、edit、write 不声明该字段。
+- [ ] TypeBox 参数为 path、可选 offset（1 起始正整数）、limit（正整数），根类型为 object。
 - [ ] 读取 UTF-8 文本，返回文件路径、行号范围、文本和继续读取提示；首版不处理图像。
 - [ ] 默认读取 200 行，输出最多 32768 字节；超长单行明确标记截断，不伪造完整内容。
 - [ ] 大文件采用有读取/内存边界的处理，不能把输出截断误当作读取内存已受限。
 - [ ] 空文件、越界、不可读、二进制文件和取消分别有明确结果。
 
-**验收 M3-R：** offset=3、limit=2 返回第 3、4 行；CRLF 行号正确；截断后 nextOffset 正确；空文件正常返回；越界不会误读其他范围。
+**验收 M3-R：** read 的工具定义 readOnly 为 true，读取抛出异常时结果为 error/none；offset=3、limit=2 返回第 3、4 行；CRLF 行号正确；截断后 nextOffset 正确；空文件正常返回；越界不会误读其他范围。
 
 ### M3-B：bash
 
@@ -554,10 +562,10 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 - [ ] 新文件采用排他创建避免意外覆盖；父目录创建也受路径范围检查。
 - [ ] 已存在文件 overwrite=false 时不改变内容；overwrite=true 时使用受控替换。
 - [ ] 文件创建后写入失败可能已产生副作用，保留真实/未知状态，禁止误标为未执行。
-- [ ] index.ts 只装配 read、bash、edit、write；read 可并行，bash/edit/write 默认要求串行。
+- [ ] index.ts 只装配 read、bash、edit、write；read 可并行且声明 readOnly: true，bash/edit/write 默认要求串行且不声明 readOnly。
 - [ ] 不新增独立 grep、find、ls 工具；这些需求通过 bash 完成。
 
-**验收 M3-W：** 新文件成功创建；默认不覆盖已有文件；显式覆盖行为正确；只注册四个工具；所有失败路径都有可追查状态。
+**验收 M3-W：** 新文件成功创建；默认不覆盖已有文件；显式覆盖行为正确；只注册四个工具，仅 read 的 readOnly 为 true；所有失败路径都有可追查状态。
 
 **验证命令：** node node_modules/vitest/dist/cli.js --run test/tools。Bash/平台测试缺少必要环境时必须列出未验收项，不得把跳过等同于通过。
 

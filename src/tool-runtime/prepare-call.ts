@@ -1,7 +1,7 @@
 import type { AppError, JsonObject } from "../shared/errors.ts";
 import type { ToolCall } from "../shared/messages.ts";
 import type { PreparedToolCall, ToolExecutionContext, ToolResult } from "../shared/tools.ts";
-import type { RegisteredTool, ToolRegistry } from "./registry.ts";
+import { type RegisteredTool, type ToolRegistry, UnvalidatedArgumentsError } from "./registry.ts";
 
 export interface ReadyToolCall {
 	readonly ok: true;
@@ -171,13 +171,35 @@ export async function executePreparedToolCall(
 			startedAt,
 			finishedAt: new Date().toISOString(),
 		};
+		// success 与 error 必须互相印证；矛盾的结果不能当作成功或普通失败采信。
+		if ((result.status === "success") !== (result.error === null)) {
+			result = failureResult(
+				call,
+				callError("工具返回的 status 与 error 不一致", {
+					stage: "execute",
+					reportedStatus: output.status,
+					hasError: output.error !== null,
+				}),
+				{ status: "unknown", sideEffectStatus: "unknown", startedAt },
+			);
+		}
 	} catch (cause) {
-		// 工具没有返回结果时不能推断没有副作用，也不能自动重试修改操作。
-		result = failureResult(call, callError(`工具执行结果未知：${errorMessage(cause)}`, { stage: "execute" }), {
-			status: "unknown",
-			sideEffectStatus: "unknown",
-			startedAt,
-		});
+		if (cause instanceof UnvalidatedArgumentsError) {
+			// 工具尚未启动，确定没有副作用。
+			result = failureResult(call, callError(cause.message, { stage: "validation" }));
+		} else if (tool.readOnly) {
+			// 只读工具抛出异常不会产生副作用，按普通失败处理，Run 可以继续。
+			result = failureResult(call, callError(`工具执行失败：${errorMessage(cause)}`, { stage: "execute" }), {
+				startedAt,
+			});
+		} else {
+			// 工具没有返回结果时不能推断没有副作用，也不能自动重试修改操作。
+			result = failureResult(call, callError(`工具执行结果未知：${errorMessage(cause)}`, { stage: "execute" }), {
+				status: "unknown",
+				sideEffectStatus: "unknown",
+				startedAt,
+			});
+		}
 	}
 	if (hooks.afterToolCall) {
 		try {

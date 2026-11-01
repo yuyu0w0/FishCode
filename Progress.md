@@ -11,7 +11,7 @@
 | M1-R1 至 M1-R4 修订 | 离线实现与验收完成 | 2026-10-29 | 见下方 M1 修订记录 |
 | M1-R5 真实冒烟测试 | 已完成 | 2026-10-30 | Flash 与 Pro 两轮工具调用均通过；思考增量已在 Pro 上实际验证 |
 | 配置读取与校验 | 未开始 | — | loadConfig 仍明确返回 config_not_implemented |
-| M2-A Map 注册表与统一调用管线 | 已完成并验收 | 2026-11-02 | 42 项工具运行时测试通过；与模块一联合回归共 131 项通过 |
+| M2-A Map 注册表与统一调用管线 | 已完成并验收 | 2026-11-02 | 48 项工具运行时测试通过；全量回归共 137 项通过 |
 | M2-B、M3—M6、集成验收、真实效果验收 | 未开始 | — | — |
 
 ## F0：项目基础、配置与共享协议
@@ -123,10 +123,19 @@
 
 **已执行验证命令：** `node node_modules/vitest/dist/cli.js --run test/tool-runtime`；`node node_modules/vitest/dist/cli.js --run test/tool-runtime test/model/adapter.test.ts test/model/deepseek-client.test.ts`；`npm run check`。
 
+**代码审查后修订（2026-11-02）：** 针对 CR 的前三项问题先补测试再修复。
+
+- [x] 管线校验工具返回值：status 与 error 自相矛盾（success 带 error，非 success 无 error）时降级为 unknown/unknown，details 记录工具上报的 status。
+- [x] 注册表拒绝根类型不是 object 的参数 Schema（config_error）。
+- [x] 参数未经校验即进入 execute 记为 error/none（工具未启动，startedAt=null）。
+- [x] 共享协议新增可选字段 `ToolDefinition.readOnly`（默认 false）：声明只读的工具抛出异常记为 error/none，Run 可继续；未声明的工具仍保守记为 unknown/unknown。Plan 第 5.2 节字段表、5.3 节错误映射表及 M3-R、M3-W 已同步，read 实现时必须声明 `readOnly: true`。
+- 复测：工具运行时测试 48 项（注册表 8、调用管线 40），全量 137 项通过；`npm run check` 退出 0。
+
 **未验收：** M2-B 并发、批次事件与队列取消；真实文件/进程工具；Node 22 与其他操作系统。
 
 ## 计划修订记录
 
 | 日期 | 修订内容 |
 |---|---|
+| 2026-11-02 | ToolDefinition 新增可选 readOnly；第 5.3 节补充工具异常、返回值矛盾和未校验参数三行；M2-A 补充根 Schema 与返回值校验；M3-R、M3-W 要求 read 声明 readOnly: true |
 | 2026-10-29 | 按 DeepSeek 官方文档修改 maxOutputTokens 默认值；超时拆分为首字超时与流空闲超时；参数 JSON 解析统一归模块二；新增第 5.3 节错误映射表；新增 M4-P 系统提示词任务；重排章节编号（审查重点并入 4.2，原第 13、14 节改为第 12、13 节）；验收记录迁入本文件 |
