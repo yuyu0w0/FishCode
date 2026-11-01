@@ -463,13 +463,13 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 **创建文件：** src/tool-runtime/registry.ts、prepare-call.ts；test/tool-runtime/registry.test.ts、prepare-call.test.ts。
 
-- [ ] 测试注册、重复名称拒绝、未知工具以及模型声明导出。
-- [ ] 注册时编译 TypeBox schema；声明只导出模型需要的信息，不包含执行函数。
-- [ ] prepare-call 是唯一解析 argumentsJson 的位置：空字符串、非法 JSON、非对象 JSON 均生成 tool_error 结果，content 向模型说明错误以便修正。
-- [ ] JSON.parse 后严格校验，不默认将字符串数字等偷偷转换为合法参数。
-- [ ] 执行前调用 beforeToolCall，允许拒绝；实际执行后调用 afterToolCall。
-- [ ] 校验失败、工具异常和钩子异常按第 5.3 节统一分类；后置钩子错误保留真实执行事实。
-- [ ] ToolResult 区分模型可读内容和日志详情；错误不能仅写一句文本却仍标记成功。
+- [x] 测试注册、重复名称拒绝、未知工具以及模型声明导出。
+- [x] 注册时编译 TypeBox schema；声明只导出模型需要的信息，不包含执行函数。
+- [x] prepare-call 是唯一解析 argumentsJson 的位置：空字符串、非法 JSON、非对象 JSON 均生成 tool_error 结果，content 向模型说明错误以便修正。
+- [x] JSON.parse 后严格校验，不默认将字符串数字等偷偷转换为合法参数。
+- [x] 执行前调用 beforeToolCall，允许拒绝；实际执行后调用 afterToolCall。
+- [x] 校验失败、工具异常和钩子异常按第 5.3 节统一分类；后置钩子错误保留真实执行事实。
+- [x] ToolResult 区分模型可读内容和日志详情；错误不能仅写一句文本却仍标记成功。
 
 **验收 M2-A：** 未注册工具、空参数、非法 JSON、缺少字段和被拒绝调用的执行次数为 0，且均产生 status=error、sideEffectStatus=none 的结果；合法工具定义可在不使用 any 的情况下注册并调用；模型声明可序列化。
 

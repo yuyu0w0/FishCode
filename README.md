@@ -2,7 +2,7 @@
 
 FishCode 是使用 TypeScript 和 Node.js 自主实现的单 Agent 编码 CLI。完整规格和任务见 [Plan.md](Plan.md)。
 
-当前完成 F0 和模块一：工程配置、共享协议、配置入口及 DeepSeek 流式客户端。模块一支持 Flash/Pro、思考开关与 low/high/max、按思考模式取官方默认值的输出上限、增量事件、取消、首字超时与流空闲超时、按 Plan.md 第 5.3 节分类的错误和用量统计，关闭自动重试。各阶段完成情况与验收记录见 [Progress.md](Progress.md)。配置读取与校验、四工具、AgentLoop、上下文压缩、会话存储和 CLI 尚未实现。
+当前完成 F0、模块一及 M2-A：工程配置、共享协议、配置入口、DeepSeek 流式客户端、Map 工具注册表与单次调用管线。模块一支持 Flash/Pro、思考开关与 low/high/max、按思考模式取官方默认值的输出上限、增量事件、取消、首字超时与流空闲超时、按 Plan.md 第 5.3 节分类的错误和用量统计，关闭自动重试。各阶段完成情况与验收记录见 [Progress.md](Progress.md)。配置读取与校验、M2-B 批量调度、四工具、AgentLoop、上下文压缩、会话存储和 CLI 尚未实现。
 
 ## 环境
 
@@ -39,7 +39,7 @@ npm run check
 F0 没有行为测试文件；模块一的离线测试通过实际 SDK 与注入的本地 fetch/流响应验证，不使用真实 Key，也不访问收费 API。执行：
 
 ```powershell
-node node_modules/vitest/dist/cli.js --run test/model/adapter.test.ts test/model/deepseek-client.test.ts
+node node_modules/vitest/dist/cli.js --run test/model/adapter.test.ts test/model/deepseek-client.test.ts test/tool-runtime
 npm run check
 ```
 
@@ -82,6 +82,14 @@ npm run check
 | FISHCODE_BASH_PATH | tools.bashPath，Windows 显式指定 Git Bash 可执行文件 |
 
 后续 CLI 完成且配置行为实现后，可在 PowerShell 设置 `$env:FISHCODE_BASH_PATH = 'C:\Program Files\Git\bin\bash.exe'`，在 Bash 设置 `export FISHCODE_BASH_PATH=/usr/bin/bash`，再按启动说明运行。示例路径需按本机安装位置调整。
+
+## 工具注册与单次调用
+
+`src/tool-runtime/registry.ts` 导出 `ToolRegistry`：通过 `register()` 注册带 TypeBox Schema 的工具，注册时编译校验器；`getModelTools()` 返回可传入模型请求的声明，不含执行函数。
+
+`src/tool-runtime/prepare-call.ts` 导出 `runToolCall(registry, call, context, hooks?)`。参数准备与执行也可分别调用 `prepareToolCall()` 和 `executePreparedToolCall()`，供后续批量调度复用。前置钩子返回 `{ allowed: true }` 或 `{ allowed: false, reason }`，后置钩子接收完整结果；两者均可异步执行。
+
+参数错误和明确拒绝返回 `error/none`，不执行工具；执行异常没有结果时返回 `unknown/unknown`。钩子异常抛出 `ToolPipelineError`，其 `result` 保留真实执行事实，调用方应停止后续派发并记录该结果。取消信号在执行前检查，已启动操作等待工具自行清理，不自动重试或提前冒充已终止。
 
 ## 共享协议
 
@@ -149,7 +157,7 @@ npm run check
 
 离线验收不能证明真实 DeepSeek 的可用性、模型权限或思考强度效果。真实模型、Bash 进程、文件工具、会话恢复和业务任务成功率仍未验收。
 
-Pi（[earendil-works/pi](https://github.com/earendil-works/pi)）用于架构和行为参考，FishCode 未导入 Pi 运行时，也未复制其源码。模块一复用 OpenAI SDK 的 HTTP/SSE 与 Node.js 取消能力，自主实现 DeepSeek 字段适配、流式累积和结果边界；TypeBox 工具校验与 diff 差异生成仍留待后续模块。
+Pi（[earendil-works/pi](https://github.com/earendil-works/pi)）用于架构和行为参考，FishCode 未导入 Pi 运行时，也未复制其源码。模块一复用 OpenAI SDK 的 HTTP/SSE 与 Node.js 取消能力，自主实现 DeepSeek 字段适配、流式累积和结果边界；M2-A 复用 TypeBox 编译与校验能力，自主实现工具注册和调用管线；diff 差异生成留待后续工具模块。
 
 ## 添加真实 API 并手动测试
 

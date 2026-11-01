@@ -11,7 +11,8 @@
 | M1-R1 至 M1-R4 修订 | 离线实现与验收完成 | 2026-10-29 | 见下方 M1 修订记录 |
 | M1-R5 真实冒烟测试 | 已完成 | 2026-10-30 | Flash 与 Pro 两轮工具调用均通过；思考增量已在 Pro 上实际验证 |
 | 配置读取与校验 | 未开始 | — | loadConfig 仍明确返回 config_not_implemented |
-| M2—M6、集成验收、真实效果验收 | 未开始 | — | — |
+| M2-A Map 注册表与统一调用管线 | 已完成并验收 | 2026-11-02 | 42 项工具运行时测试通过；与模块一联合回归共 131 项通过 |
+| M2-B、M3—M6、集成验收、真实效果验收 | 未开始 | — | — |
 
 ## F0：项目基础、配置与共享协议
 
@@ -103,6 +104,26 @@
 **结论：** 客户端行为正确。Pro 第 1 轮原始流中的 77 字思考内容被完整累积；22 次增量与 24 个片段的差额是空字符串或 null 片段，客户端按设计不发布空增量。Flash 两轮和 Pro 第 2 轮的原始流里虽有 reasoning_content 字段，但内容为空，说明是服务端在这些简单请求上没有输出思考，不是参数没生效或客户端解析遗漏。Pro 第 1 轮的思考内容在第 2 轮被回传，请求没有返回 400，验证了带工具时回传 reasoning_content 的路径。
 
 **后续注意：** 即使开启思考，reasoningContent 也可能为空或 null。M4 的 Loop、M6 的界面以及测试都不能假定每轮必有思考内容；回传时空值按现有适配器规则发送空字符串。复测共消耗 770 + 952 = 1722 个 token（首次运行另有 770 个 token），金额未核实。
+
+## M2-A：Map 注册表与统一调用管线
+
+**范围（2026-11-02 验收）：** 实现注册、参数准备和单次工具执行；不含 M2-B 批量调度、M3 真实工具或 M4 AgentLoop。共享协议、依赖和模型客户端保持原状。
+
+**已完成步骤：**
+
+- [x] `registry.ts`：Map 注册表；拒绝重名与四个内置工具名之外的名称；注册时编译 TypeBox Schema，闭包保留 Schema 与执行参数的类型对应关系，不使用 any。
+- [x] `getModelTools()` 只导出 toolName、description、parametersSchema；Schema 使用快照，修改原始定义或导出声明不会改变注册时的校验规则。
+- [x] `prepare-call.ts`：`prepareToolCall()` 唯一解析 argumentsJson，拒绝空字符串、非法 JSON、null、数组、标量及 Schema 不符；不转换类型或补入默认值，校验错误提供模型可读说明与结构化详情。
+- [x] `executePreparedToolCall()` 执行准备好的调用；`runToolCall()` 组合准备与执行。beforeToolCall 在实际执行阶段调用，返回 allowed 决策，拒绝时附 reason；实际执行后等待 afterToolCall 完成。
+- [x] 普通失败保留工具返回的状态、日志证据和真实副作用；执行抛错但未报告结果时保守标记 unknown/unknown，不重试。钩子异常抛出携带真实结果的 ToolPipelineError，持久化失败保留 persistence_error 分类，其他钩子异常使用 internal_error。
+- [x] 执行前及前置钩子返回后检查取消；未启动结果为 not_started/none，已启动操作等待工具清理，不覆盖已成功完成的结果。钩子接收快照，避免误改实际参数或执行事实。
+- [x] 独立只读审查发现的两个问题先通过回归测试复现再修复：异步前置钩子期间外部修改准备参数造成批准与执行不一致；structuredClone(Error) 丢失 AppError 分类字段。执行入口现立即快照调用，错误按共享字段复制为普通对象。异步后置钩子的等待测试经临时移除 await 验证能发现提前返回。
+
+**验收记录（2026-11-02）：** Windows、Node v24.14.0、npm 11.11.0；注册表测试 7 项、调用管线测试 35 项，共 42 项通过。工具运行时与模块一联合离线回归为 4 个文件、131 项通过；npm run check 退出 0，Biome 检查 22 个文件，TypeScript 无错误。测试全部使用内存工具，不访问真实 API、不执行实际文件或 Bash 工具。未执行构建、依赖安装或 Git 提交。
+
+**已执行验证命令：** `node node_modules/vitest/dist/cli.js --run test/tool-runtime`；`node node_modules/vitest/dist/cli.js --run test/tool-runtime test/model/adapter.test.ts test/model/deepseek-client.test.ts`；`npm run check`。
+
+**未验收：** M2-B 并发、批次事件与队列取消；真实文件/进程工具；Node 22 与其他操作系统。
 
 ## 计划修订记录
 

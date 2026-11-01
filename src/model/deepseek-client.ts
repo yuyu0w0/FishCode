@@ -23,13 +23,14 @@ import {
 type TimeoutKind = "first_chunk" | "stream_idle";
 type AbortReason = "cancelled" | TimeoutKind;
 
+/** 限制超时配置范围，避免 Node.js 定时器溢出后变成极短等待。 */
 function timeoutOption(field: string, value: number): number {
 	if (!Number.isSafeInteger(value) || value <= 0 || value > MAX_TIMEOUT_MS)
 		configError(field, `${field} must be an integer from 1 to ${MAX_TIMEOUT_MS}`);
 	return value;
 }
 
-/** Plan section 5.3: user cancellation is final; either timeout may succeed if the same request is sent again. */
+/** 用户取消不可重试；两种超时标记为可重试，仅供上层决策，客户端不会自动重发。 */
 function abortFailure(reason: AbortReason): AppError {
 	if (reason === "cancelled")
 		return { code: "cancelled", message: "DeepSeek request cancelled", retryable: false, details: null };
@@ -44,7 +45,7 @@ function abortFailure(reason: AbortReason): AppError {
 	};
 }
 
-/** Plan section 5.3: abnormal finish reasons, plus a stream that closed without one. */
+/** 将异常结束原因或缺失结束原因转换为统一错误；正常结束由调用处处理。 */
 function finishFailure(finishReason: Exclude<ModelFinishReason, "stop" | "tool_calls"> | null): AppError {
 	const details = { finishReason };
 	switch (finishReason) {
@@ -81,7 +82,7 @@ function finishFailure(finishReason: Exclude<ModelFinishReason, "stop" | "tool_c
 	}
 }
 
-/** Plan section 5.3: HTTP status mapping; a null status means the connection or stream failed. */
+/** 按 HTTP 状态区分配置、协议和传输错误；null 表示连接或流处理失败。 */
 function httpFailure(status: number | null): AppError {
 	const details = { httpStatus: status };
 	if (status === null)
@@ -93,6 +94,7 @@ function httpFailure(status: number | null): AppError {
 	return { code: "transport_error", message, retryable: status === 429 || status >= 500, details };
 }
 
+/** 发起单次流式请求并累积结果；只返回工具调用声明，不执行工具。 */
 export class DeepSeekClient implements ModelClient {
 	private readonly client: OpenAI;
 	private readonly firstChunkTimeoutMs: number;
@@ -111,13 +113,16 @@ export class DeepSeekClient implements ModelClient {
 		this.client = new OpenAI({
 			apiKey: options.apiKey,
 			baseURL: options.baseURL ?? MODEL_DEFAULTS.baseURL,
+			// 关闭 SDK 自动重试，保证一次 generate 最多发起一次请求。
 			maxRetries: 0,
 			logLevel: "off",
 			...(options.fetch ? { fetch: options.fetch } : {}),
 		});
 	}
 
+	/** 成功时返回完整回复；失败时抛出统一错误，并附带仅供诊断的部分结果。 */
 	async generate(request: ModelRequest, options: GenerateOptions = {}): Promise<ModelResponse> {
+		// 每次调用独立保存标识、累积状态和取消控制器，避免并发请求相互影响。
 		const controller = new AbortController();
 		const attemptId = randomUUID();
 		const messageId = randomUUID();
@@ -132,12 +137,13 @@ export class DeepSeekClient implements ModelClient {
 		let abortReason: AbortReason | null = null;
 		let ended = false;
 		const stop = (reason: AbortReason) => {
+			// 保留最先发生的取消或超时原因，防止后续信号覆盖错误分类。
 			if (!controller.signal.aborted) {
 				abortReason = reason;
 				controller.abort();
 			}
 		};
-		// Only one transport timer runs at a time; it is paused while a chunk and its observers are processed.
+		// 首包等待与流空闲共用一个定时器；处理分片和等待事件回调时暂停计时。
 		const armTimer = (kind: TimeoutKind) => {
 			clearTimeout(timer);
 			timer = setTimeout(
@@ -157,18 +163,20 @@ export class DeepSeekClient implements ModelClient {
 		const checkAbort = () => {
 			if (abortReason !== null) throw new ModelRequestError(abortFailure(abortReason));
 		};
+		// 缺失的用量保留为 null，并通过 usageIncomplete 明确标记，不自行推算。
 		const snapshot = (): ModelResponse => ({
 			message: { messageId, role: "assistant", content, reasoningContent, toolCalls: [...toolCalls], createdAt },
 			finishReason,
 			usage: { ...usage },
 			usageIncomplete: Object.values(usage).some((value) => value === null),
 		});
+		// 等待异步回调以维持事件顺序；取消信号可中断等待，回调异常转换为内部错误。
 		const emit = async (event: ModelEvent) => {
 			let onObserverAbort: (() => void) | undefined;
 			try {
 				const observed = Promise.resolve(options.onEvent?.(event));
 				if (controller.signal.aborted) {
-					// Deliver terminal failure notifications, but never wait indefinitely for observers.
+					// 已终止时仍调用回调发送收尾通知，但不再等待回调完成。
 					void observed.catch(() => {});
 					checkAbort();
 					return;
@@ -192,6 +200,7 @@ export class DeepSeekClient implements ModelClient {
 			}
 		};
 		const end = async () => {
+			// 先记录已发送状态，即使回调失败也不重复发送 model_end。
 			ended = true;
 			await emit({
 				type: "model_end",
@@ -212,7 +221,7 @@ export class DeepSeekClient implements ModelClient {
 			if (options.signal?.aborted) stop("cancelled");
 			checkAbort();
 			armTimer("first_chunk");
-			// The SDK timeout only bounds the wait for response headers; our first-chunk timer covers the same span and beyond.
+			// SDK 超时只覆盖等待响应头；自有首包定时器会继续覆盖到收到首个流式分片。
 			const stream = await this.client.chat.completions.create(body, {
 				signal: controller.signal,
 				timeout: this.firstChunkTimeoutMs,
@@ -221,7 +230,7 @@ export class DeepSeekClient implements ModelClient {
 			for await (const raw of stream) {
 				pauseTimer();
 				checkAbort();
-				// Usage can be billed even when the accompanying choice is malformed.
+				// 即使同一分片的回复结构无效，也先保留已报告用量；缺失字段不覆盖此前值。
 				const reported = parseDeepSeekUsage(
 					typeof raw === "object" && raw !== null && "usage" in raw ? raw.usage : null,
 				);
@@ -235,6 +244,7 @@ export class DeepSeekClient implements ModelClient {
 				const chunk = parseDeepSeekChunk(raw);
 				if (finishReason !== null && (chunk.content || chunk.reasoningContent || chunk.toolCalls.length))
 					protocolError("Content arrived after the terminal chunk");
+				// 思考与正文分别累积，并发布对应增量，供前端逐步显示。
 				if (chunk.reasoningContent) {
 					reasoningContent = (reasoningContent ?? "") + chunk.reasoningContent;
 					await emit({
@@ -256,6 +266,7 @@ export class DeepSeekClient implements ModelClient {
 					});
 					checkAbort();
 				}
+				// 工具调用可交错分片：按 index 合并，参数保留为原始 JSON 字符串。
 				for (const delta of chunk.toolCalls) {
 					const call = pending.get(delta.index) ?? { toolCallId: "", toolName: "", argumentsJson: "" };
 					if (delta.id !== undefined && call.toolCallId && call.toolCallId !== delta.id)
@@ -283,7 +294,7 @@ export class DeepSeekClient implements ModelClient {
 				if (!pending.size) protocolError("Missing completed tool calls");
 				const seen = new Set<string>();
 				const completed: ToolCall[] = [];
-				// Only structure is checked here; argumentsJson is passed through verbatim for the tool pipeline.
+				// 仅在正常结束后校验索引连续、标识唯一和字段完整；参数原样交给工具流水线校验。
 				for (const [position, [index, call]] of [...pending.entries()].sort(([a], [b]) => a - b).entries()) {
 					if (index !== position || !call.toolCallId || !call.toolName || seen.has(call.toolCallId))
 						protocolError("Incomplete or duplicate tool call");
@@ -298,6 +309,7 @@ export class DeepSeekClient implements ModelClient {
 		} catch (error) {
 			controller.abort();
 			cleanup();
+			// 失败时保留部分文本和用量用于诊断，但清空工具调用，避免执行不完整结果。
 			toolCalls = [];
 			let failure: AppError;
 			if (abortReason !== null) failure = abortFailure(abortReason);
@@ -308,7 +320,7 @@ export class DeepSeekClient implements ModelClient {
 				try {
 					await end();
 				} catch {
-					/* Preserve the original failure if an observer also fails. */
+					/* 收尾回调再次失败时，仍保留最初的请求错误。 */
 				}
 			}
 			throw new ModelRequestError(failure, snapshot());
