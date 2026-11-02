@@ -2,7 +2,7 @@
 
 FishCode 是使用 TypeScript 和 Node.js 自主实现的单 Agent 编码 CLI。完整规格和任务见 [Plan.md](Plan.md)。
 
-当前完成 F0、模块一及 M2-A：工程配置、共享协议、配置入口、DeepSeek 流式客户端、Map 工具注册表与单次调用管线。模块一支持 Flash/Pro、思考开关与 low/high/max、按思考模式取官方默认值的输出上限、增量事件、取消、首字超时与流空闲超时、按 Plan.md 第 5.3 节分类的错误和用量统计，关闭自动重试。各阶段完成情况与验收记录见 [Progress.md](Progress.md)。配置读取与校验、M2-B 批量调度、四工具、AgentLoop、上下文压缩、会话存储和 CLI 尚未实现。
+当前完成 F0、模块一及模块二：工程配置、共享协议、配置入口、DeepSeek 流式客户端、Map 工具注册表、单次调用管线及有并发上限的批量调度。模块一支持 Flash/Pro、思考开关与 low/high/max、按思考模式取官方默认值的输出上限、增量事件、取消、首字超时与流空闲超时、按 Plan.md 第 5.3 节分类的错误和用量统计，关闭自动重试。各阶段完成情况与验收记录见 [Progress.md](Progress.md)。配置读取与校验、四工具、AgentLoop、上下文压缩、会话存储和 CLI 尚未实现。
 
 ## 环境
 
@@ -83,13 +83,19 @@ npm run check
 
 后续 CLI 完成且配置行为实现后，可在 PowerShell 设置 `$env:FISHCODE_BASH_PATH = 'C:\Program Files\Git\bin\bash.exe'`，在 Bash 设置 `export FISHCODE_BASH_PATH=/usr/bin/bash`，再按启动说明运行。示例路径需按本机安装位置调整。
 
-## 工具注册与单次调用
+## 工具注册与调用
 
 `src/tool-runtime/registry.ts` 导出 `ToolRegistry`：通过 `register()` 注册带 TypeBox Schema 的工具，注册时编译校验器；`getModelTools()` 返回可传入模型请求的声明，不含执行函数。
 
-`src/tool-runtime/prepare-call.ts` 导出 `runToolCall(registry, call, context, hooks?)`。参数准备与执行也可分别调用 `prepareToolCall()` 和 `executePreparedToolCall()`，供后续批量调度复用。前置钩子返回 `{ allowed: true }` 或 `{ allowed: false, reason }`，后置钩子接收完整结果；两者均可异步执行。
+`src/tool-runtime/prepare-call.ts` 导出 `runToolCall(registry, call, context, hooks?)`。参数准备与执行也可分别调用 `prepareToolCall()` 和 `executePreparedToolCall()`，供批量调度复用。前置钩子返回 `{ allowed: true }` 或 `{ allowed: false, reason }`，后置钩子接收完整结果；两者均可异步执行。
 
-参数错误和明确拒绝返回 `error/none`，不执行工具；执行异常没有结果时返回 `unknown/unknown`。钩子异常抛出 `ToolPipelineError`，其 `result` 保留真实执行事实，调用方应停止后续派发并记录该结果。取消信号在执行前检查，已启动操作等待工具自行清理，不自动重试或提前冒充已终止。
+参数错误和明确拒绝返回 `error/none`，不执行工具；声明 readOnly 的工具抛出异常返回 `error/none`，其他工具未报告结果的执行异常返回 `unknown/unknown`。钩子异常抛出 `ToolPipelineError`，其 `result` 保留真实执行事实，调用方应停止后续派发并记录该结果。取消信号在执行前检查，已启动操作等待工具自行清理，不自动重试或提前冒充已终止。
+
+`src/tool-runtime/execute-batch.ts` 导出 `executeBatch(registry, calls, context, options?)`，选项为 mode、maxConcurrency、hooks 和 onEvent。默认 parallel、并发上限 4；任一工具声明 sequential 时整批串行。返回 `{ outcomes, error }`：outcomes 始终按输入顺序排列；error 只保存首次导致停止派发的错误，普通工具失败仅在各自结果中记录。
+
+正常批次先准备全部参数并发布准备错误，随后按管线完成顺序发送 tool_end；未启动项在收尾时补齐事件。配置非法或重复调用 ID 会在派发前整体拒绝，返回 not_started 结果，不发送工具事件。onEvent 接收快照，异步回调在批次返回前完成；回调异常属于基础设施失败，界面等非关键观察者应由上层隔离。
+
+取消、未知副作用或基础设施错误会停止新派发，并等待已启动操作清理。只有调用方取消会通过信号通知已启动的工具和钩子；未知副作用、钩子或观察者失败不中止其他正在运行的调用，后置钩子拿到的信号也不会因批次内部停止而中止。工具自己上报的 cancelled、internal_error 等（副作用已知）只记录在该调用结果中，不停止整批。工具报告未知副作用后立即停止派发，不等待异步后置钩子完成才停止。事件的会话信息、运行信息及 seq 由后续统一事件发布器补充。
 
 ## 共享协议
 

@@ -12,7 +12,8 @@
 | M1-R5 真实冒烟测试 | 已完成 | 2026-10-30 | Flash 与 Pro 两轮工具调用均通过；思考增量已在 Pro 上实际验证 |
 | 配置读取与校验 | 未开始 | — | loadConfig 仍明确返回 config_not_implemented |
 | M2-A Map 注册表与统一调用管线 | 已完成并验收 | 2026-11-02 | 48 项工具运行时测试通过；全量回归共 137 项通过 |
-| M2-B、M3—M6、集成验收、真实效果验收 | 未开始 | — | — |
+| M2-B 有上限的批量执行器 | 已完成并验收 | 2026-11-02 | 44 项批量测试通过；工具运行时共 92 项、联合离线回归共 181 项通过 |
+| M3—M6、集成验收、真实效果验收 | 未开始 | — | — |
 
 ## F0：项目基础、配置与共享协议
 
@@ -132,6 +133,32 @@
 - 复测：工具运行时测试 48 项（注册表 8、调用管线 40），全量 137 项通过；`npm run check` 退出 0。
 
 **未验收：** M2-B 并发、批次事件与队列取消；真实文件/进程工具；Node 22 与其他操作系统。
+
+## M2-B：有上限的批量执行器
+
+**范围（2026-11-02）：** 在 `fishcode-m2` 分支新增 `src/tool-runtime/execute-batch.ts` 和 `test/tool-runtime/execute-batch.test.ts`，复用 M2-A；不修改共享协议、模型客户端或依赖，不实现真实工具或 AgentLoop。
+
+**已完成步骤：**
+
+- [x] `executeBatch(registry, calls, context, options?)` 支持 sequential/parallel；默认 parallel、maxConcurrency=4。任一已注册工具声明 sequential 时整批串行，即使该项参数错误也遵守声明。
+- [x] 派发前检查模式、正安全整数并发上限及整批重复 toolCallId；拒绝时所有输入按位置返回 not_started/none，不进入钩子或发布工具事件。
+- [x] 按输入顺序准备全部参数，先发布准备错误，再以有上限的工作池执行合法调用。普通参数错误、前置拒绝、只读工具异常与已报告的普通工具失败不终止其他合法调用。
+- [x] tool_end 按调用管线完成顺序发布，outcomes 按原始输入顺序返回；观察者接收结果快照。批次 error 只记录首次停止派发的错误，普通工具失败保留在各自 outcome。
+- [x] 用户取消、未知副作用或基础设施错误停止派发，等待已启动管线、工具清理和异步事件回调；只有用户取消会通过信号通知已启动调用；未启动调用补齐终态。内部失败不修改调用方的 AbortController，不自动重试工具或事件。
+- [x] 结果进入 afterToolCall 时即检查未知副作用和停止条件，避免异步结果记录期间其他工作者继续派发。补测先复现 B 报告 unknown、后置钩子阻塞、A 完成后仍启动 C 的竞态，再修复；后续钩子错误保留最早的未知副作用错误。
+- [x] 覆盖并发上限 2/默认 4、整批串行、B/A 事件与 A/B 结果、重复 ID 零执行、取消中清理、准备异常、前后置钩子和观察者失败、正反时序的首错稳定及父信号监听器释放。独立只读审查无阻塞发现，提出的首错逆序与监听器覆盖建议均已补齐。
+
+**代码审查后修订（2026-11-02）：** 先补测试复现、再修复三项停止语义问题（7 项新测试在旧实现上均失败）。
+
+- [x] 去掉批次内部 AbortController：工具与钩子只接收调用方信号，触发停止的调用的 afterToolCall 拿到未中止的信号，可正常记录未知副作用。
+- [x] 未知副作用、钩子或观察者失败只停止派发，不再中止其他正在运行的调用。
+- [x] 只有调用方取消或结果副作用未知（status/sideEffectStatus 为 unknown）才停止整批；工具自报的 cancelled、internal_error、persistence_error 作为该调用的普通失败，Run 继续。
+
+**验收记录：** Windows、Node v24.14.0、npm 11.11.0；批量测试 44 项通过，工具运行时合计 92 项；与模块一联合离线回归为 5 个文件、181 项通过。`npm run check` 退出 0，Biome 检查 24 个文件，TypeScript 无错误；所有测试使用内存工具和可手动释放的 Promise，不调用真实 API。未执行构建、依赖安装或 Git 提交。
+
+**已执行验证命令：** `node node_modules/vitest/dist/cli.js --run test/tool-runtime/execute-batch.test.ts`；`node node_modules/vitest/dist/cli.js --run test/tool-runtime`；`node node_modules/vitest/dist/cli.js --run test/tool-runtime test/model/adapter.test.ts test/model/deepseek-client.test.ts`；`npm run check`。
+
+**未验收：** M3 真实文件和进程的终止清理；M4 事件序号、工具启动计数和历史写入；Node 22 与其他操作系统。
 
 ## 计划修订记录
 

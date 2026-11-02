@@ -484,12 +484,12 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 **创建文件：** src/tool-runtime/execute-batch.ts；test/tool-runtime/execute-batch.test.ts。
 
-- [ ] 提供 sequential / parallel 全局模式；任一工具要求 sequential 时整批串行，沿用讨论中的 Pi 规则。
-- [ ] 并行模式先按调用顺序完成准备，再以工作池执行；活动调用数量不超过 maxConcurrency。
-- [ ] tool_end 按完成顺序发出，outcomes 和历史结果按原始调用顺序返回。
-- [ ] 取消后停止派发新调用，等待已启动调用清理；未启动、已取消、结果未知分别记录。
-- [ ] 每个调用都有结束状态，工具超时不通过“只返回超时但后台继续”实现。
-- [ ] 同一批重复调用 ID 在派发前整体拒绝；不为普通写入自动加重试。
+- [x] 提供 sequential / parallel 全局模式；任一工具要求 sequential 时整批串行，沿用讨论中的 Pi 规则。
+- [x] 并行模式先按调用顺序完成准备，再以工作池执行；活动调用数量不超过 maxConcurrency。
+- [x] tool_end 按完成顺序发出，outcomes 和历史结果按原始调用顺序返回。
+- [x] 取消后停止派发新调用，等待已启动调用清理；未启动、已取消、结果未知分别记录。
+- [x] 每个调用都有结束状态，工具超时不通过“只返回超时但后台继续”实现。
+- [x] 同一批重复调用 ID 在派发前整体拒绝；不为普通写入自动加重试。
 
 **验收 M2-B：** 并发上限为 2 时峰值恰为不超过 2；B 先于 A 完成时事件为 B/A，返回结果仍为 A/B；取消后剩余排队调用启动次数为 0。
 
