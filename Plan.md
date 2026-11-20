@@ -501,14 +501,14 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 **创建文件：** src/platform 全部六个文件；test/tools/workspace.test.ts。
 
-- [ ] 工作区路径解析同时检查规范化路径和真实路径；新文件检查最近存在的父目录，处理 ../、不同盘符、符号链接和目录目标。
-- [ ] 文件工具允许范围默认是当前 workspace；需要其他根目录时由宿主配置，模型参数不能改变授权根。
-- [ ] file-queue.ts 以真实路径为键，为同文件完整读改写过程排队；未存在文件使用规范化绝对路径。
-- [ ] process-runner.ts 使用明确 executable 与 argv，工作目录固定在配置工作区或合法子目录。
-- [ ] process-tree.ts 处理 Windows 与 POSIX 子进程树终止；命令输出关闭后才完成清理。
-- [ ] output-limit.ts 按字节和行数截断，保持 UTF-8 边界，生成继续读取或完整日志位置。
-- [ ] Windows 显式发现或配置 Git Bash；找不到时报告依赖缺失，不静默切换成另一种 shell。
-- [ ] 文件操作和进程操作通过可注入接口测试；首版只实现本地 backend。
+- [x] 工作区路径解析同时检查规范化路径和真实路径；新文件检查最近存在的父目录，处理 ../、不同盘符、符号链接和目录目标。
+- [x] 文件工具允许范围默认是当前 workspace；需要其他根目录时由宿主配置，模型参数不能改变授权根。
+- [x] file-queue.ts 以真实路径为键，为同文件完整读改写过程排队；未存在文件使用规范化绝对路径。
+- [x] process-runner.ts 使用明确 executable 与 argv，工作目录固定在配置工作区或合法子目录。
+- [x] process-tree.ts 处理 Windows 与 POSIX 子进程树终止；命令输出关闭后才完成清理。实际平台验证范围见 Progress.md。
+- [x] output-limit.ts 按字节和行数截断，保持 UTF-8 边界，生成继续读取或完整日志位置。
+- [x] Windows 显式发现或配置 Git Bash；找不到时报告依赖缺失，不静默切换成另一种 shell。
+- [x] 文件操作和进程操作通过可注入接口测试；首版只实现本地 backend。
 
 **验收 M3-F：** 临时工作区内操作成功；路径逃逸、跨根符号链接和向目录写文件被拒绝；中文输出不乱码；Bash 缺失有明确诊断。工作目录检查是应用约束，不宣称 Bash 获得 OS 沙箱。
 

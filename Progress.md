@@ -13,7 +13,8 @@
 | 配置读取与校验 | 未开始 | — | loadConfig 仍明确返回 config_not_implemented |
 | M2-A Map 注册表与统一调用管线 | 已完成并验收 | 2026-11-02 | 48 项工具运行时测试通过；全量回归共 137 项通过 |
 | M2-B 有上限的批量执行器 | 已完成并验收 | 2026-11-02 | 44 项批量测试通过；工具运行时共 92 项、联合离线回归共 181 项通过 |
-| M3—M6、集成验收、真实效果验收 | 未开始 | — | — |
+| M3-F 工具共用底层能力 | 已实现，Windows 已验收 | 2026-11-20 | 平台测试 18 项、联合离线回归 199 项通过；POSIX 待实测 |
+| M3-R/B/E/W、M4—M6、集成验收、真实效果验收 | 未开始 | — | — |
 
 ## F0：项目基础、配置与共享协议
 
@@ -159,6 +160,21 @@
 **已执行验证命令：** `node node_modules/vitest/dist/cli.js --run test/tool-runtime/execute-batch.test.ts`；`node node_modules/vitest/dist/cli.js --run test/tool-runtime`；`node node_modules/vitest/dist/cli.js --run test/tool-runtime test/model/adapter.test.ts test/model/deepseek-client.test.ts`；`npm run check`。
 
 **未验收：** M3 真实文件和进程的终止清理；M4 事件序号、工具启动计数和历史写入；Node 22 与其他操作系统。
+
+## M3-F：工具共用的底层能力
+
+**范围（2026-11-20）：** 在 `fishcode-m3` 分支新增六个 `src/platform` 模块与 `test/tools/workspace.test.ts`。先运行新增测试，确认因平台模块尚不存在而失败，再实现并复测。
+
+- 路径解析检查规范化路径和真实路径；新文件从最近存在的父路径解析。宿主可提供额外读写根，进程工作目录限于工作区。
+- 文件后端支持读句柄和排他创建；同文件队列使用解析后的路径，调用方将读取到写入放在同一个队列操作中。
+- 进程使用显式 executable、argv 和环境变量，分别消费 stdout 与 stderr。超时和取消等待终止操作与输出关闭。Windows 使用 Git Bash 发现与 `taskkill /T`，POSIX 使用独立进程组。
+- 输出截断保留 UTF-8 边界，按完整行给出续读位置，或附上调用方提供的完整日志路径。流式采集和日志落盘分别在 M3-R、M3-B 接入。
+
+**验收记录：** Windows、Node v24.14.0、npm 11.11.0。平台测试 18 项通过（包含真实 Git Bash 的授权子目录与两路输出，以及 Windows 父子进程清理），联合离线测试 199 项通过，`npm run check` 退出 0。未调用真实 API。
+
+**验证命令：** `node node_modules/vitest/dist/cli.js --run test/tools`；`node node_modules/vitest/dist/cli.js --run test/tools test/tool-runtime test/model`；`npm run check`。
+
+**未验收：** POSIX 进程树与路径的实际行为、最低支持版本 Node 22。Windows 清理使用父 PID 定位进程树，提前脱离或父进程已退出的后代无法保证覆盖。工作目录检查属于应用约束，不能限制 Bash 命令自身的文件访问。
 
 ## 计划修订记录
 
