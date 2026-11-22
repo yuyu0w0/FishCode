@@ -516,12 +516,12 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 **创建文件：** src/tools/read.ts；test/tools/read.test.ts。
 
-- [ ] 定义中声明 `readOnly: true`（read 不修改任何文件），使读取异常（权限、IO 错误）记为 error/none，不触发 tool_effect_unknown 而终止 Run；bash、edit、write 不声明该字段。
-- [ ] TypeBox 参数为 path、可选 offset（1 起始正整数）、limit（正整数），根类型为 object。
-- [ ] 读取 UTF-8 文本，返回文件路径、行号范围、文本和继续读取提示；首版不处理图像。
-- [ ] 默认读取 200 行，输出最多 32768 字节；超长单行明确标记截断，不伪造完整内容。
-- [ ] 大文件采用有读取/内存边界的处理，不能把输出截断误当作读取内存已受限。
-- [ ] 空文件、越界、不可读、二进制文件和取消分别有明确结果。
+- [x] 定义中声明 `readOnly: true`（read 不修改任何文件），使读取异常（权限、IO 错误）记为 error/none，不触发 tool_effect_unknown 而终止 Run；bash、edit、write 不声明该字段。
+- [x] TypeBox 参数为 path、可选 offset（1 起始正整数）、limit（正整数），根类型为 object。
+- [x] 读取 UTF-8 文本，返回文件路径、行号范围、文本和继续读取提示；首版不处理图像。
+- [x] 默认读取 200 行，正文最多 32768 字节；超长单行明确标记截断，不伪造完整内容。
+- [x] 大文件采用有读取/内存边界的处理，不能把输出截断误当作读取内存已受限。
+- [x] 空文件、越界、不可读、二进制文件和取消分别有明确结果。
 
 **验收 M3-R：** read 的工具定义 readOnly 为 true，读取抛出异常时结果为 error/none；offset=3、limit=2 返回第 3、4 行；CRLF 行号正确；截断后 nextOffset 正确；空文件正常返回；越界不会误读其他范围。
 
