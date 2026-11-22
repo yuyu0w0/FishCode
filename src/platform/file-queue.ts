@@ -23,3 +23,5 @@ export class FileQueue {
 		}
 	}
 }
+
+export const fileQueue = new FileQueue();
