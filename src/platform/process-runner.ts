@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, type SpawnOptions, spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { posix, win32 } from "node:path";
@@ -72,8 +72,10 @@ interface ProcessRequest {
 }
 
 interface ProcessBackend {
-	readonly spawn?: typeof spawn;
-	readonly terminate?: (pid: number) => Promise<void>;
+	readonly spawn?: (executable: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
+	/** 子进程在 stdin 上等待放行，准备完成后才能执行实际命令。 */
+	readonly prepare?: (pid: number, signal: AbortSignal) => Promise<void>;
+	readonly terminate?: (pid: number, rootExited: boolean) => Promise<void>;
 }
 
 interface ProcessResult {
@@ -103,8 +105,9 @@ export async function runProcess(
 		shell: false,
 		windowsHide: true,
 		detached: process.platform !== "win32",
-		stdio: ["ignore", "pipe", "pipe"],
+		stdio: [backend.prepare ? "pipe" : "ignore", "pipe", "pipe"],
 	});
+	const startup = new AbortController();
 	let closed = false;
 	let stopReason: ProcessResult["stopReason"] = null;
 	let termination: Promise<void> | undefined;
@@ -114,8 +117,14 @@ export async function runProcess(
 	function stopProcess(): void {
 		const pid = child.pid;
 		if (closed || termination || pid === undefined) return;
+		startup.abort();
+		child.stdin?.destroy();
 		termination = Promise.resolve()
-			.then(() => (backend.terminate ?? terminateProcessTree)(pid))
+			.then(() =>
+				backend.terminate
+					? backend.terminate(pid, child.exitCode !== null || child.signalCode !== null)
+					: terminateProcessTree(pid),
+			)
 			.catch((cause: unknown) => {
 				failures.push(new Error("无法完成进程树清理", { cause }));
 				// 尽力关闭本进程持有的资源，同时保留进程树清理失败的事实。
@@ -140,6 +149,22 @@ export async function runProcess(
 		stopProcess();
 	}
 
+	function onStdinError(cause: Error): void {
+		if (!startup.signal.aborted) onChildError(cause);
+	}
+
+	async function releaseStartup(): Promise<void> {
+		if (!backend.prepare || child.pid === undefined || !child.stdin || startup.signal.aborted) return;
+		try {
+			await backend.prepare(child.pid, startup.signal);
+			if (!startup.signal.aborted) child.stdin.end("\n");
+		} catch (cause) {
+			if (startup.signal.aborted) return;
+			failures.push(cause);
+			stopProcess();
+		}
+	}
+
 	async function consume(stream: Readable | null, channel: ProcessOutput["channel"]): Promise<void> {
 		if (!stream) return;
 		try {
@@ -154,10 +179,12 @@ export async function runProcess(
 	}
 
 	child.on("error", onChildError);
+	child.stdin?.on("error", onStdinError);
 	const completion = new Promise<Pick<ProcessResult, "exitCode" | "exitSignal">>((resolve) => {
 		// exit 只能说明主进程退出，close 才说明子进程的输出管道已关闭。
 		child.once("close", (exitCode: number | null, exitSignal: NodeJS.Signals | null) => {
 			closed = true;
+			startup.abort();
 			clearTimeout(timer);
 			resolve({ exitCode, exitSignal });
 		});
@@ -167,7 +194,12 @@ export async function runProcess(
 	if (timeoutMs !== undefined && stopReason === null) timer = setTimeout(() => requestStop("timeout"), timeoutMs);
 
 	try {
-		const [exit] = await Promise.all([completion, consume(child.stdout, "stdout"), consume(child.stderr, "stderr")]);
+		const [exit] = await Promise.all([
+			completion,
+			consume(child.stdout, "stdout"),
+			consume(child.stderr, "stderr"),
+			releaseStartup(),
+		]);
 		await termination;
 		if (failures.length === 1) throw failures[0];
 		if (failures.length > 1) throw new AggregateError(failures, "进程运行或清理失败");
@@ -176,5 +208,6 @@ export async function runProcess(
 		clearTimeout(timer);
 		signal?.removeEventListener("abort", onAbort);
 		child.removeListener("error", onChildError);
+		child.stdin?.removeListener("error", onStdinError);
 	}
 }

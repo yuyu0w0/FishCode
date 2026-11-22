@@ -14,12 +14,14 @@ import type { ToolRegistry } from "./registry.ts";
 
 /** 会话、运行和事件序号由上层事件发布器补充。 */
 export type ToolBatchEvent = Pick<Extract<AgentEvent, { type: "tool_end" }>, "type" | "payload">;
+export type ToolProgressEvent = Pick<Extract<AgentEvent, { type: "tool_update" }>, "type" | "payload">;
 
 export interface ExecuteBatchOptions {
 	readonly mode?: ExecutionMode;
 	readonly maxConcurrency?: number;
 	readonly hooks?: ToolCallHooks;
 	readonly onEvent?: (event: ToolBatchEvent) => void | Promise<void>;
+	readonly onUpdate?: (event: ToolProgressEvent) => void | Promise<void>;
 }
 
 export interface BatchExecutionResult {
@@ -69,6 +71,7 @@ export async function executeBatch(
 	const maxConcurrency = options.maxConcurrency === undefined ? TOOLS_DEFAULTS.maxConcurrency : options.maxConcurrency;
 	const hooks = { ...options.hooks };
 	const onEvent = options.onEvent;
+	const onUpdate = options.onUpdate;
 	function rejectBatch(error: AppError): BatchExecutionResult {
 		return { outcomes: input.map((call) => notStartedResult(call, error)), error };
 	}
@@ -169,7 +172,17 @@ export async function executeBatch(
 				if (!prepared?.ok) continue;
 				let result: ToolResult;
 				try {
-					result = await executePreparedToolCall(prepared, executionContext, executionHooks);
+					const callContext: ToolExecutionContext = onUpdate
+						? {
+								...executionContext,
+								onUpdate: (content) =>
+									onUpdate({
+										type: "tool_update",
+										payload: { toolCallId: prepared.call.toolCallId, content },
+									}),
+							}
+						: executionContext;
+					result = await executePreparedToolCall(prepared, callContext, executionHooks);
 				} catch (cause) {
 					if (cause instanceof ToolPipelineError) {
 						stop(cause);

@@ -270,7 +270,7 @@ FishCode/
 | TokenUsage | inputTokens、outputTokens、totalTokens、cacheHitTokens、cacheMissTokens |
 | ToolDefinition | toolName、description、parametersSchema、executionMode、readOnly（可选，默认 false）、execute |
 | PreparedToolCall | toolCallId、toolName、arguments |
-| ToolExecutionContext | sessionId、runId、workspaceRoot、signal |
+| ToolExecutionContext | sessionId、runId、workspaceRoot、signal、onUpdate（可选） |
 | ToolResult | toolCallId、toolName、status、sideEffectStatus、content、details、error、startedAt、finishedAt |
 | RunLimits | maxTurns、maxToolCalls、maxDurationMs |
 | RunState | sessionId、runId、status、turnCount、toolCallCount、startedAt |
@@ -311,7 +311,7 @@ AgentEvent 的 payload 按 type 固定，不使用任意字段字典代替判别
 - 用量未知不能填零；cacheHitTokens、cacheMissTokens 是输入用量细分，汇总时不重复相加。
 - ToolResult.status 与 sideEffectStatus 分别表达执行结果和真实副作用；失败或取消不等于没有修改。
 - RunResult.stopReason、modelFinishReason 和命令结果分别记录；model_stop 不表示业务验证通过。
-- ToolDefinition.execute 与 ToolExecutionContext.signal 只用于内存运行时，不进入模型声明或会话序列化。
+- ToolDefinition.execute 与 ToolExecutionContext 的 signal、onUpdate 只用于内存运行时，不进入模型声明或会话序列化。
 - ToolDefinition.readOnly 为可选声明，表示工具在任何情况下都不产生副作用；只有 read 声明为 true，bash、edit、write 不声明。该字段仅供调用管线在工具抛出未报告的异常时判定 sideEffectStatus，不进入模型声明。
 - seq 由事件发布入口统一分配。
 - 共享类型不依赖 SDK 响应类型；扩展数据使用 unknown 或可序列化 JSON 类型，不使用 any。运行时边界校验留在对应模块实现。
@@ -529,16 +529,16 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 **创建文件：** src/tools/bash.ts；test/tools/bash.test.ts。
 
-- [ ] 参数为 command 和可选 timeout（秒）；执行上下文明确 shell 类型和工作区。
-- [ ] 创建 Bash 子进程，流式收集 stdout/stderr，节流发布进度。
-- [ ] 返回退出码、耗时、输出和截断信息；非零退出码返回错误结果并保留日志。
-- [ ] 超时或取消终止进程树，结束前清理计时器、监听器和文件句柄。
-- [ ] 为运行进程构造明确环境，不自动传入 DeepSeek API Key；项目确有凭证需求时由宿主显式配置。
-- [ ] 工具说明中写明用法边界（执行目录、超时、输出截断）；使用 rg、git diff 等的行为指引放在系统提示词（M4-P）。
-- [ ] 输出过长保留末尾及日志引用；完整日志的读取路径由明确配置允许，不破坏工作区限制。
-- [ ] 不把命令参数校验或 cwd 限制宣称为任意命令的沙箱。
+- [x] 参数为 command 和可选 timeout（秒）；执行上下文明确 shell 类型和工作区。
+- [x] 创建 Bash 子进程，流式收集 stdout/stderr，节流发布进度。
+- [x] 返回退出码、耗时、输出和截断信息；非零退出码返回错误结果并保留日志。
+- [x] 超时或取消终止进程树，结束前清理计时器、监听器和文件句柄。Windows Git Bash 在命令执行前记录 MSYS PID 与进程组，供主进程提前退出后的清理使用。实际平台验证范围见 Progress.md。
+- [x] 为运行进程构造明确环境，不自动传入 DeepSeek API Key；项目确有凭证需求时由宿主显式配置。
+- [x] 工具说明中写明用法边界（执行目录、超时、输出截断）；使用 rg、git diff 等的行为指引放在系统提示词（M4-P）。
+- [x] 输出过长保留末尾及日志引用；完整日志的读取路径由明确配置允许，不破坏工作区限制。
+- [x] 不把命令参数校验或 cwd 限制宣称为任意命令的沙箱。
 
-**验收 M3-B：** 输出、退出码和进度一致；退出码 1 被保留为失败证据；取消父进程后测试子进程不残留；日志截断不丢完整日志引用；默认环境中不存在 DeepSeek Key。
+**验收 M3-B：** 输出、退出码和进度一致；退出码 1 被保留为失败证据；父进程提前退出后，超时或取消仍可清理占用管道的同组后台进程；日志截断不丢完整日志引用；默认环境中不存在 DeepSeek Key。
 
 ### M3-E：edit
 

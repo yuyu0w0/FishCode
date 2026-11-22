@@ -15,7 +15,8 @@
 | M2-B 有上限的批量执行器 | 已完成并验收 | 2026-11-02 | 44 项批量测试通过；工具运行时共 92 项、联合离线回归共 181 项通过 |
 | M3-F 工具共用底层能力 | 已实现，Windows 已验收 | 2026-11-20 | 平台测试 18 项、联合离线回归 199 项通过；POSIX 待实测 |
 | M3-R 只读文本工具 | 已实现并验收 | 2026-11-22 | Read 测试 18 项通过，含示例文档；联合离线回归 217 项通过 |
-| M3-B/E/W、M4—M6、集成验收、真实效果验收 | 未开始 | — | — |
+| M3-B Bash 命令工具 | 已实现，Windows Git Bash 已验收 | 2026-11-22 | Bash 测试 20 项、联合离线回归 238 项通过 |
+| M3-E/W、M4—M6、集成验收、真实效果验收 | 未开始 | — | — |
 
 ## F0：项目基础、配置与共享协议
 
@@ -183,11 +184,30 @@
 
 - 复用 M3-F 的工作区文件访问和输出截断，按 8 KiB 分块读取并解码。偏移之前只计行数，不保存正文，达到输出限制后停止读取。返回正文以外的路径和续读提示不计入正文限额。
 - 换行按 LF 或 CRLF 计数，支持文件开头的 UTF-8 BOM。拒绝已扫描数据中的非法 UTF-8 和 NUL。超长首行返回可显示的前缀，`nextOffset` 为 `null`。
-- 通过模块二的注册表与调用管线运行测试，覆盖参数校验、页边界、字节限额、空文件、读取权限异常和取消。直接读取 [GUIDE_AIR_001.md](test/doc/GUIDE_AIR_001.md)，确认第 3、4 行的类型和标题，以及从第 5 行续读的版本号。
+- 通过模块二的注册表与调用管线运行测试，覆盖参数校验、页边界、字节限额、空文件、读取权限异常和取消。直接读取 [GUIDE_AIR_001.md](test/fixtures/read/GUIDE_AIR_001.md)，确认第 3、4 行的类型和标题，以及从第 5 行续读的版本号。
 
 **验收记录：** Read 测试 18 项通过，示例定向测试 1 项通过，联合离线回归 217 项通过，`npm run check` 退出 0。
 
 **验证命令：** `node node_modules/vitest/dist/cli.js --run test/tools/read.test.ts`；`node node_modules/vitest/dist/cli.js --run test/tools/read.test.ts -t GUIDE_AIR_001`；`node node_modules/vitest/dist/cli.js --run test/tools test/tool-runtime test/model`；`npm run check`。
+
+## M3-B：Bash 命令工具
+
+**范围（2026-11-22）：** 在 `fishcode-m3` 新增 `src/tools/bash.ts` 和 `test/tools/bash.test.ts`。先运行新增测试，确认因 Bash 模块尚不存在而失败，再实现并复测。修正一处旧的 Read 示例路径，使它与已移动的夹具一致。
+
+- 从工作区根目录串行执行 Bash，默认超时 120 秒，调用参数上限 600 秒。子进程仅继承必要环境变量，项目变量可由宿主显式传入。工作目录是执行起点，命令的文件访问仍取决于宿主权限。
+- 按流独立解码 stdout/stderr，再按收到文本的顺序合并。默认保留末尾 32 KiB、最多 2000 行，日志写入工作区的 `.fishcode`。日志可用 Read 分页读取，宿主如配置外部日志目录，需为该目录配置读写授权。
+- 模块二通过可选的 `onUpdate` 发布带调用 ID 的 `tool_update`。进度是节流后的输出预览，异步观察者积压时以最终结果补足。进程退出证据和日志分别记录，普通非零退出仍允许执行后续调用。
+- 创建日志文件属于已发生的副作用。命令超时、取消或运行器异常时保留输出和日志，命令副作用尚无法确认时返回 `unknown`。Windows Git Bash 结合 MSYS 和 Windows 进程关系清理，覆盖 Windows 进程表中已失去直接父进程的 `sleep.exe`。
+
+**验收记录：** Windows 真实 Git Bash 下 Bash 测试 17 项通过，联合离线回归 235 项通过，`npm run check` 退出 0。已验证非零退出码、截断日志可读、超时与取消清理及默认不传入 DeepSeek API Key。
+
+**验证命令：** `node node_modules/vitest/dist/cli.js --run test/tools/bash.test.ts`；`node node_modules/vitest/dist/cli.js --run test/tools test/tool-runtime test/model`；`npm run check`。
+
+**未验收：** POSIX 的实际进程树行为、Node 22。已脱离可追踪进程组或父子关系的后台进程仍超出当前清理机制的保证。
+
+**后台进程清理修复（2026-11-22）：** Bash 启动后先等 stdin 放行。运行器按 Windows PID 查到 Bash 的 MSYS PID 和独立进程组后才执行命令，清理时即使组长已退出，也能用保存的进程组找到后台进程。启动阶段取消会关闭放行管道，用户命令不执行。
+
+新增三项回归。旧实现中，Bash 先退出、后台进程继续持有管道的超时和取消用例均等了约 9.3 秒。修复后两条用例分别约 2.6 秒和 0.8 秒返回，并验证了后台 PID 已退出；第三条确认启动阶段取消时未执行用户命令。Windows 下联合离线回归 238 项及 `npm run check` 通过。
 
 ## 计划修订记录
 

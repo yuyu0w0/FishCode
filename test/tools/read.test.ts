@@ -249,7 +249,7 @@ describe("read", () => {
 it("示例文档 GUIDE_AIR_001.md 返回中文标题和正确的续读行号", async () => {
 	const workspaceRoot = fileURLToPath(new URL("../../", import.meta.url));
 	const registry = await localRead(workspaceRoot);
-	const path = "test/doc/GUIDE_AIR_001.md";
+	const path = "test/fixtures/read/GUIDE_AIR_001.md";
 	const result = await read(registry, { path, offset: 3, limit: 2 }, workspaceRoot);
 	expect(result).toMatchObject({
 		status: "success",

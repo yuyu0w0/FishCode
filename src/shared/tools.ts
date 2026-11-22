@@ -14,6 +14,8 @@ export interface ToolExecutionContext {
 	readonly runId: string;
 	readonly workspaceRoot: string;
 	readonly signal: AbortSignal;
+	/** 绑定当前调用的可选进度通知，不属于模型参数。 */
+	readonly onUpdate?: (content: string) => void | Promise<void>;
 }
 
 export interface ToolResult {
