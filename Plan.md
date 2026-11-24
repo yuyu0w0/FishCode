@@ -558,12 +558,12 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 **创建文件：** src/tools/write.ts、index.ts；test/tools/write.test.ts。
 
-- [ ] 参数为 path、content、可选 overwrite（建议默认 false）；支持显式整文件重写。
-- [ ] 新文件采用排他创建避免意外覆盖；父目录创建也受路径范围检查。
-- [ ] 已存在文件 overwrite=false 时不改变内容；overwrite=true 时使用受控替换。
-- [ ] 文件创建后写入失败可能已产生副作用，保留真实/未知状态，禁止误标为未执行。
-- [ ] index.ts 只装配 read、bash、edit、write；read 可并行且声明 readOnly: true，bash/edit/write 默认要求串行且不声明 readOnly。
-- [ ] 不新增独立 grep、find、ls 工具；这些需求通过 bash 完成。
+- [x] 参数为 path、content、可选 overwrite（默认 false）；支持显式整文件重写。
+- [x] 新文件采用排他创建避免意外覆盖；父目录创建也受路径范围检查。
+- [x] 已存在文件 overwrite=false 时不改变内容；overwrite=true 时使用受控替换。
+- [x] 文件创建后写入失败可能已产生副作用，保留真实/未知状态，禁止误标为未执行。
+- [x] index.ts 只装配 read、bash、edit、write；read 可并行且声明 readOnly: true，bash/edit/write 默认要求串行且不声明 readOnly。
+- [x] 不新增独立 grep、find、ls 工具；这些需求通过 bash 完成。
 
 **验收 M3-W：** 新文件成功创建；默认不覆盖已有文件；显式覆盖行为正确；只注册四个工具，仅 read 的 readOnly 为 true；所有失败路径都有可追查状态。
 

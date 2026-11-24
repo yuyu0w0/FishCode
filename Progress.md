@@ -17,7 +17,8 @@
 | M3-R 只读文本工具 | 已实现并验收 | 2026-11-22 | Read 测试 18 项通过，含示例文档；联合离线回归 217 项通过 |
 | M3-B Bash 命令工具 | 已实现，Windows Git Bash 已验收 | 2026-11-22 | Bash 测试 20 项、联合离线回归 238 项通过 |
 | M3-E Edit 局部编辑工具 | 已实现并验收 | 2026-11-22 | Edit 测试 19 项通过，含示例文档；联合离线回归 257 项通过 |
-| M3-W、M4—M6、集成验收、真实效果验收 | 未开始 | — | — |
+| M3-W Write 整文件写入和工具装配 | 已实现并验收 | 2026-11-24 | Write 与注册测试 15 项、联合离线回归 272 项通过 |
+| M4—M6、集成验收、真实效果验收 | 未开始 | — | — |
 
 ## F0：项目基础、配置与共享协议
 
@@ -222,6 +223,19 @@
 **验收记录：** Windows 上 Edit 测试 19 项、示例定向测试 1 项、联合离线回归 257 项通过，`npm run check` 退出 0。
 
 **验证命令：** `node node_modules/vitest/dist/cli.js --run test/tools/edit.test.ts`；`node node_modules/vitest/dist/cli.js --run test/tools/edit.test.ts -t GUIDE_AIR_001`；`node node_modules/vitest/dist/cli.js --run test/tools test/tool-runtime test/model`；`npm run check`。
+
+## M3-W：Write 整文件写入和工具装配
+
+**范围（2026-11-24）：** 在 `fishcode-m3` 新增 `src/tools/write.ts`、`src/tools/index.ts` 和 `test/tools/write.test.ts`。先运行新增测试确认因工具装配模块尚不存在而失败，再实现并复测。
+
+- Write 与 Edit 共用按真实路径排队的文件操作。新建前解析授权路径，创建缺失的父目录后再次检查，再排他打开文件。现有文件默认保留，显式允许覆盖时复用同目录受控替换。
+- 文件或父目录已创建时，后续失败仍记录已产生的副作用。递归创建失败且无法确认已创建目录时报告未知，写入失败时不猜测已写入字节数。
+- 装配入口只注册 read、bash、edit、write。只有 read 是只读并可并行，其余三个要求串行。
+- 实际调用 Write 创建 [test.md](test/fixtures/write/test.md)，写入 68 字节。重复写入返回 `file_exists`，通过 Read 读回三行原文。自动化用例在临时工作区复现相同相对路径。
+
+**验收记录：** Windows 上 Write 与注册测试 15 项、联合离线回归 272 项通过，`npm run check` 退出 0。
+
+**验证命令：** `node node_modules/vitest/dist/cli.js --run test/tools/write.test.ts`；`node node_modules/vitest/dist/cli.js --run test/tools test/tool-runtime test/model`；`npm run check`。
 
 ## 计划修订记录
 
