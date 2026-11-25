@@ -381,8 +381,8 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 | 后续任务 | 承接内容与时点 |
 |---|---|
 | 配置读取与校验 | 实现 defaults.ts/load-config.ts 的读取、合并和校验行为，并先写 test/config/load-config.test.ts；在依赖真实配置的客户端装配与 M6 启动验收前完成。测试覆盖优先级、默认值、文件错误、版本、凭证、按模式取值的 maxOutputTokens 及主请求/摘要预算 |
-| M4-C | 在运行限制测试需要时创建 test/helpers/fake-clock.ts，提供可注入单调时间；模块一的超时测试使用测试框架时钟 |
-| M4-L | 创建 ScriptedModel 和 InMemoryHistory，再开展多轮循环测试；后续模块复用，不导入 Pi 运行时 |
+| M4-C 测试依赖 | 已创建 test/helpers/fake-clock.ts，由测试显式推进单调时间。模型客户端的首字和流空闲超时继续通过测试框架时钟验证 |
+| M4-L 测试依赖 | 已创建 ScriptedModel 和 InMemoryHistory，供后续模块复用。测试通过 FishCode 自有接口接入 |
 
 ## 6. 模块一：DeepSeek 客户端
 
@@ -575,43 +575,47 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 
 **创建文件：** src/agent/system-prompt.ts；test/agent/system-prompt.test.ts。
 
-- [ ] 提供纯函数 buildSystemPrompt(input)，输入为工作区根路径、平台与 shell 类型、已注册工具名称列表、可选项目规则文本（AGENTS.md 原文）；输出 SystemMessage。不读取文件、环境变量或时钟。
-- [ ] 固定段落顺序：角色与目标 → 工作环境（工作区、平台、Bash 类型）→ 工具使用指引 → 编码与验证规范 → 停止与汇报要求 → 项目规则。
-- [ ] 工具使用指引：用 bash 执行 rg/ls/find/git diff 等查询及项目规定的检查；修改前先 read 当前原文；edit 的 oldText 必须唯一且取自最新读取；整文件重写才使用 write 且显式 overwrite；不描述未注册的工具，不重复工具 Schema。
-- [ ] 编码与验证规范：遵守项目规则；修改后运行与改动相关的检查；只依据工具结果报告“已修改/已验证”，不得把计划或推测当作完成；未验证时如实说明。
-- [ ] 停止与汇报要求：任务完成或无法继续时给出最终回答，列出修改文件、执行的检查及其退出结果、未完成项；需要用户决定时停止并提问，不自行扩大范围。
-- [ ] 项目规则段原文嵌入并标明来源，不静默截断；为空时省略整段。
-- [ ] 输出确定：相同输入逐字节相同，不包含时间戳、随机 ID 或每轮变化的内容，便于命中 DeepSeek 前缀缓存；不包含 API Key 或环境变量值。
+- [x] 提供纯函数 buildSystemPrompt(input)，输入为工作区根路径、平台（win32/linux/darwin）与 shell 类型（git-bash/bash）、已注册工具名称列表、可选项目规则文本（AGENTS.md 原文）；只返回提示词正文字符串，由 AgentLoop 包装为 SystemMessage（messageId 固定为 system，createdAt 取 Run 开始时间）。不读取文件、环境变量或时钟。
+- [x] 工具名称须为 read、bash、edit、write 的非空、不重复子集，否则以 config_error 拒绝；输出按 read→bash→edit→write 固定顺序，未注册工具的条目与专属指引一并省略。
+- [x] 固定段落顺序：角色与目标 → 工作环境（工作区、平台、Bash 类型；Git Bash 下同时给出 /盘符/ 形式路径）→ 工具使用指引 → 编码与验证规范 → 停止与汇报要求 → 优先级 → 项目规则。
+- [x] 工具使用指引：用 bash 执行 rg/ls/find/git diff 等查询及项目规定的检查；不用 bash 修改文件；不运行交互式或常驻命令；修改前先 read 当前原文；edit 的 oldText 必须唯一且取自最新读取，失败后重新读取；整文件重写才使用 write 且显式 overwrite；结果未知时先核实再重做。不描述未注册的工具，不重复工具 Schema。
+- [x] 编码与验证规范：遵守项目规则；修改后运行与改动相关的检查；只依据工具结果报告“已修改/已验证”，不得把计划或推测当作完成；未验证时如实说明；摘要只用于定位。
+- [x] 停止与汇报要求：任务完成或无法继续时给出最终回答，列出修改文件、执行的检查及其退出结果、未完成项；需要用户决定时停止并提问，不自行扩大范围；运行中追加的消息以最新一条为准。
+- [x] 优先级：用户当前指令 > 项目规则 > 默认规范；项目规则不能解除“不自动提交或推送 Git”“目录限制不是沙箱”。
+- [x] 项目规则段以 <project_rules source="AGENTS.md"> 包裹原文并标明来源，不裁剪、不转义、不截断；为空或仅含空白时省略整段。
+- [x] 输出确定：相同输入逐字节相同，统一 LF，不包含时间戳、随机 ID 或每轮变化的内容，便于命中 DeepSeek 前缀缓存；不包含 API Key 或环境变量值。
 
-**验收 M4-P：** 快照测试覆盖有/无项目规则两种情况；相同输入两次输出一致；文本中只出现 read、bash、edit、write 四个工具名；不含凭证或时间信息；项目规则全文保留。
+**验收 M4-P：** 快照测试覆盖有/无项目规则两种情况；相同输入（含打乱工具顺序）两次输出一致；行首“- 工具名：”格式的工具条目恰为已注册工具；不含凭证或时间信息；项目规则全文保留；未知工具名被拒绝。
 
 ### M4-L：主循环与历史
 
-**创建文件：** src/agent/agent-loop.ts；test/agent/agent-loop.test.ts。
+**创建文件：** src/agent/agent-loop.ts、test/agent/agent-loop.test.ts、test/helpers/scripted-model.ts、test/helpers/in-memory-history.ts。
 
-- [ ] 注入 ModelClient、批量工具执行器、ContextManager、HistoryStore、EventSink、时钟和 M4-P 生成的系统提示词。
-- [ ] 系统提示词作为上下文首条消息交给 ContextManager，与历史分开保存，不随每次 Run 重复追加到历史。
-- [ ] 每次启动只追加一次用户消息，建立 runId；同会话第二个 run 请求明确拒绝。
-- [ ] 每轮执行“检查限制→应用 steer→准备上下文→请求模型→判断响应→执行工具→保存结果”。
-- [ ] 正常无工具响应先检查待应用 steer，无补充才以 model_stop 结束。
-- [ ] 最终队列检查与关闭 steer 接收入口使用一个同步临界操作；发现已接收补充则继续，只有队列为空才进入 closing，之后再等待异步收尾。
-- [ ] 助手工具调用先写入历史，再启动工具；每项结果按原调用顺序提交。
-- [ ] 普通工具错误作为结果继续；模型请求错误、未知副作用和基础设施错误按第 5.3 节映射 StopReason 并结束。
-- [ ] 流式展示与可发送历史分开；不提交残缺工具调用供后续请求使用。
+- [x] 注入 ModelClient、工具注册表、批量工具执行器、ContextManager、HistoryStore、EventSink、时钟和 M4-P 生成的系统提示词。
+- [x] 系统提示词作为上下文首条消息交给 ContextManager，与历史分开保存，不随每次 Run 重复追加到历史。
+- [x] 每次启动只追加一次初始用户消息，建立 runId。同一 AgentLoop 实例内，同会话已有活动 Run 时拒绝再次启动。
+- [x] 每轮执行“检查默认模型轮次上限 → 应用已注入的 steer → 准备上下文 → 请求模型 → 判断响应 → 执行工具 → 保存结果”。
+- [x] 正常无工具响应先检查待应用 steer，无补充才以 model_stop 结束。
+- [x] 同步完成最终队列检查与接收入口关闭。发现已接收补充则继续，队列为空时先关闭接收，再异步保存最终结果。
+- [x] 助手工具调用先写入历史，再启动工具。按原调用顺序提交结构化结果及关联的工具消息。
+- [x] 普通工具错误作为结果继续。模型请求错误、未知副作用和基础设施错误按第 5.3 节映射 StopReason 并结束。
+- [x] 流式展示与可发送历史分开。失败请求的残缺工具调用不提交，已有未配对工具调用的历史在补齐前不可发送。
 
 **验收 M4-L：** 脚本模型可完成 read→edit→bash 失败→edit→bash 成功→最终回答；所有工具结果关联正确；模型请求失败后不重放已发生的修改；每次模型请求的首条消息均为同一系统提示词。
 
+M4-C 接续工具额度、时长检查和主动取消。M4-S 接入实际的 steer 队列与接收回执。M4-E 接续独立的事件发布器与完整事件验收。离线验收见 [Progress.md](Progress.md#m4-l主循环与历史)。
+
 ### M4-C：运行限制、主动取消和清理
 
-**创建文件：** src/agent/run-control.ts；test/agent/run-control.test.ts、test/helpers/fake-clock.ts。
+新增 src/agent/run-control.ts、test/agent/run-control.test.ts 和 test/helpers/fake-clock.ts。在 AgentLoop、DeepSeek 客户端和工具调用管线接入控制逻辑，补充集成测试。
 
-- [ ] 检查点位于上下文处理前后、模型请求前后、工具派发前和批次结束后。
-- [ ] maxTurns 计逻辑模型轮次，不计摘要请求；每次 generate 最多一次 HTTP 请求，实际调用尝试另行统计。
-- [ ] maxToolCalls 计实际启动的工具；整批超过剩余额度时整批不执行，并补齐未执行结果。
-- [ ] maxDurationMs 使用可注入单调时钟，仅在检查点判断；绝不创建 Run 截止时间的中止定时器。
-- [ ] 用户 cancel() 幂等地标记 stopping 并触发 signal，中止当前请求、停止新请求和新工具。
-- [ ] 等待已启动操作完成清理，再记录 cancelled / unknown 等状态，最后释放活动 Run。
-- [ ] 首次停止原因保持稳定，不被后续清理错误静默覆盖。
+- [x] 检查点位于上下文处理前后、模型请求前后、工具派发前和批次结束后。
+- [x] maxTurns 计逻辑主模型轮次，最后一轮返回的工具调用仍可执行。模型调用尝试单独统计，DeepSeek 每次 generate 最多发起一次 HTTP 请求。M5 的摘要请求独立于主模型轮次。
+- [x] maxToolCalls 在工具通过最终参数校验并实际启动时计数。派发前按整批调用数与剩余额度比较，超额时补齐全部 not_started 结果。
+- [x] maxDurationMs 仅在检查点用注入的单调时钟判断。达到上限时停止后续工作，正常等待已启动操作返回。
+- [x] cancel(sessionId, runId) 核对活动 Run，首次接受时同步登记停止状态并触发其 signal。重复取消和过期 runId 不再触发信号。
+- [x] 等待已启动操作清理，保存工具结果及最终 Run 记录，再发布结束事件并释放当前 Run 的会话槽位。写入失败时在最终结果中报告错误。
+- [x] 模型和工具在确定致命错误时同步通知 RunControl，保留首次停止原因。后续清理或写入错误可作为附加诊断记录。
 
 **验收 M4-C：** 假时钟越过总时长时，未返回的模型请求不被 Run 自动 abort；它返回后停止下一轮。主动取消能终止同一请求。工具额度不足不执行半批调用。清理前同会话仍不能启动第二个 Run。
 

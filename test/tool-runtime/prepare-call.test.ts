@@ -346,13 +346,16 @@ describe("unified tool execution", () => {
 		const { registry, context, executedPaths } = runtime();
 		const tool = registry.get("read");
 		if (!tool) throw new Error("read 未注册");
+		const onToolStart = vi.fn();
 		const result = await executePreparedToolCall(
 			{ ok: true, tool, call: { toolCallId: "call-x", toolName: "read", arguments: { path: 1 } } },
 			context,
+			{ onToolStart },
 		);
 		expect(result).toMatchObject({ status: "error", sideEffectStatus: "none", startedAt: null });
 		expect(result.error?.details).toMatchObject({ stage: "validation" });
 		expect(executedPaths).toEqual([]);
+		expect(onToolStart).not.toHaveBeenCalled();
 	});
 
 	it("carries the real successful write result when an after hook throws", async () => {

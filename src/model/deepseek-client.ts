@@ -136,10 +136,22 @@ export class DeepSeekClient implements ModelClient {
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let abortReason: AbortReason | null = null;
 		let ended = false;
+		let failureReported = false;
+		const reportFailure = (error: AppError) => {
+			if (failureReported) return;
+			failureReported = true;
+			const { code, message, retryable, details } = error;
+			try {
+				options.onFailure?.({ code, message, retryable, details: structuredClone(details) });
+			} catch {
+				// 失败通知不能影响错误分类或资源清理。
+			}
+		};
 		const stop = (reason: AbortReason) => {
 			// 保留最先发生的取消或超时原因，防止后续信号覆盖错误分类。
-			if (!controller.signal.aborted) {
+			if (abortReason === null && !controller.signal.aborted) {
 				abortReason = reason;
+				reportFailure(abortFailure(reason));
 				controller.abort();
 			}
 		};
@@ -307,7 +319,6 @@ export class DeepSeekClient implements ModelClient {
 			checkAbort();
 			return snapshot();
 		} catch (error) {
-			controller.abort();
 			cleanup();
 			// 失败时保留部分文本和用量用于诊断，但清空工具调用，避免执行不完整结果。
 			toolCalls = [];
@@ -316,6 +327,8 @@ export class DeepSeekClient implements ModelClient {
 			else if (error instanceof ModelRequestError) failure = error;
 			else if (error instanceof APIConnectionTimeoutError) failure = abortFailure("first_chunk");
 			else failure = httpFailure(error instanceof APIError ? (error.status ?? null) : null);
+			reportFailure(failure);
+			controller.abort();
 			if (!ended) {
 				try {
 					await end();

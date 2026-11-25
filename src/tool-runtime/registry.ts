@@ -16,7 +16,11 @@ export interface RegisteredTool extends ToolDeclaration {
 	readonly executionMode: ExecutionMode;
 	readonly readOnly: boolean;
 	readonly validate: (arguments_: unknown) => readonly ToolValidationIssue[];
-	readonly execute: (arguments_: unknown, context: ToolExecutionContext) => Promise<ToolExecutionOutput>;
+	readonly execute: (
+		arguments_: unknown,
+		context: ToolExecutionContext,
+		onStart?: () => void,
+	) => Promise<ToolExecutionOutput>;
 }
 
 export class ToolRegistryError extends Error implements AppError {
@@ -73,8 +77,13 @@ export class ToolRegistry {
 									keyword,
 									message,
 								})),
-					execute: async (arguments_: unknown, context: ToolExecutionContext) => {
+					execute: async (arguments_: unknown, context: ToolExecutionContext, onStart?: () => void) => {
 						if (!validator.Check(arguments_)) throw new UnvalidatedArgumentsError(toolName);
+						try {
+							onStart?.();
+						} catch {
+							// 启动通知属于统计，观察者异常不能改变工具执行。
+						}
 						return execute(arguments_, context);
 					},
 				}),

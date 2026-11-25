@@ -22,6 +22,8 @@ export interface ExecuteBatchOptions {
 	readonly hooks?: ToolCallHooks;
 	readonly onEvent?: (event: ToolBatchEvent) => void | Promise<void>;
 	readonly onUpdate?: (event: ToolProgressEvent) => void | Promise<void>;
+	/** 在批次停止派发时同步通知调用方，已启动任务仍会继续清理。 */
+	readonly onStop?: (error: AppError, sideEffectUnknown: boolean) => void;
 }
 
 export interface BatchExecutionResult {
@@ -30,7 +32,11 @@ export interface BatchExecutionResult {
 	readonly error: AppError | null;
 }
 
-function notStartedResult(call: Pick<ToolCall, "toolCallId" | "toolName">, error: AppError): ToolResult {
+export function notStartedResult(
+	call: Pick<ToolCall, "toolCallId" | "toolName">,
+	error: AppError,
+	finishedAt = new Date().toISOString(),
+): ToolResult {
 	return {
 		toolCallId: call.toolCallId,
 		toolName: call.toolName,
@@ -40,7 +46,7 @@ function notStartedResult(call: Pick<ToolCall, "toolCallId" | "toolName">, error
 		details: null,
 		error,
 		startedAt: null,
-		finishedAt: new Date().toISOString(),
+		finishedAt,
 	};
 }
 
@@ -72,7 +78,16 @@ export async function executeBatch(
 	const hooks = { ...options.hooks };
 	const onEvent = options.onEvent;
 	const onUpdate = options.onUpdate;
+	const onStop = options.onStop;
+	function notifyStop(error: AppError, sideEffectUnknown: boolean): void {
+		try {
+			onStop?.(structuredClone(error), sideEffectUnknown);
+		} catch {
+			// 停止通知失败时仍保留原错误，并等待已启动任务清理。
+		}
+	}
 	function rejectBatch(error: AppError): BatchExecutionResult {
+		notifyStop(error, false);
 		return { outcomes: input.map((call) => notStartedResult(call, error)), error };
 	}
 	if (mode !== "sequential" && mode !== "parallel") {
@@ -111,7 +126,7 @@ export async function executeBatch(
 	// 工具和钩子只接收调用方的取消信号：批次内部停止只停止派发，不中止已启动的调用，
 	// 也不会让记录副作用的后置钩子拿到已中止的信号而自身失败。
 	const executionContext: ToolExecutionContext = { ...context };
-	function stop(error: AppError): void {
+	function stop(error: AppError, sideEffectUnknown = false): void {
 		if (state.error !== null) return;
 		state.error = {
 			code: error.code,
@@ -119,6 +134,7 @@ export async function executeBatch(
 			retryable: error.retryable,
 			details: structuredClone(error.details),
 		};
+		notifyStop(state.error, sideEffectUnknown);
 	}
 	function onAbort(): void {
 		stop({ code: "cancelled", message: "批量工具调用已取消", retryable: false, details: null });
@@ -126,7 +142,7 @@ export async function executeBatch(
 	/** 只有副作用未知才让单个结果停止整批；工具上报的 cancelled、internal_error 等仍是该调用的普通失败。 */
 	function stopForResult(result: ToolResult): void {
 		if (result.status === "unknown" || result.sideEffectStatus === "unknown") {
-			stop(result.error ?? { code: "tool_error", message: "工具副作用未知", retryable: false, details: null });
+			stop(result.error ?? { code: "tool_error", message: "工具副作用未知", retryable: false, details: null }, true);
 		}
 	}
 	const executionHooks: ToolCallHooks = {
@@ -189,7 +205,7 @@ export async function executeBatch(
 						result = cause.result;
 					} else {
 						const error = infrastructureError(cause, "execute");
-						stop(error);
+						stop(error, true);
 						result = {
 							...notStartedResult(prepared.call, error),
 							status: "unknown",

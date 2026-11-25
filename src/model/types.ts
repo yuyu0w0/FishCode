@@ -36,6 +36,8 @@ export type ModelEvent = {
 
 export interface GenerateOptions {
 	readonly signal?: AbortSignal;
+	/** 在本次请求的首次失败确定后同步通知，随后仍需等待 generate 收尾。 */
+	readonly onFailure?: (error: AppError) => void;
 	/** 按顺序等待回调完成；回调等待期间不计入流空闲超时。 */
 	readonly onEvent?: (event: ModelEvent) => void | Promise<void>;
 }

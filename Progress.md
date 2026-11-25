@@ -18,7 +18,11 @@
 | M3-B Bash 命令工具 | 已实现，Windows Git Bash 已验收 | 2026-11-22 | Bash 测试 20 项、联合离线回归 238 项通过 |
 | M3-E Edit 局部编辑工具 | 已实现并验收 | 2026-11-22 | Edit 测试 19 项通过，含示例文档；联合离线回归 257 项通过 |
 | M3-W Write 整文件写入和工具装配 | 已实现并验收 | 2026-11-24 | Write 与注册测试 15 项、联合离线回归 272 项通过 |
-| M4—M6、集成验收、真实效果验收 | 未开始 | — | — |
+| M4-P 系统提示词 | 已实现并通过离线验收 | 2026-11-25 | 系统提示词测试 12 项、联合离线回归 284 项通过 |
+| M4-L 主循环与历史 | 已实现并通过离线验收 | 2026-11-25 | AgentLoop 新增测试 13 项，联合离线回归 297 项通过 |
+| M4-C 运行限制、主动取消和清理 | 已实现并通过离线验收 | 2026-11-25 | 新增 14 项测试，联合离线回归 311 项通过 |
+| M4-S、M4-E | 待接续 | — | 实际 steer 队列、回执和统一事件发布器 |
+| M5—M6、集成验收、真实效果验收 | 未开始 | — | — |
 
 ## F0：项目基础、配置与共享协议
 
@@ -237,9 +241,55 @@
 
 **验证命令：** `node node_modules/vitest/dist/cli.js --run test/tools/write.test.ts`；`node node_modules/vitest/dist/cli.js --run test/tools test/tool-runtime test/model`；`npm run check`。
 
+## M4-P：系统提示词
+
+**范围（2026-11-25）：** 在 `fishcode-m4` 新增 `src/agent/system-prompt.ts`、`test/agent/system-prompt.test.ts` 及快照文件。先运行测试确认模块不存在而失败，再实现并复测。
+
+- `buildSystemPrompt` 为纯函数，只返回正文字符串；SystemMessage 的 messageId 与 createdAt 由 AgentLoop 包装时提供，避免与“不读时钟、不生成随机 ID”冲突。
+- 段落以标签分隔：environment、tools、coding_rules、reporting、priority、project_rules；项目规则放在最后以利于前缀缓存。
+- 工具名校验为四工具的非空不重复子集，按固定顺序输出；未注册工具的专属指引一并省略。
+- 补充了计划外但源自已实现行为的指引：不用 bash 改文件、不运行常驻命令、edit 失败后重读、截断日志可 read、结果未知先核实。
+
+**验收记录：** Windows 上系统提示词测试 12 项、联合离线回归（test/tools、tool-runtime、model、agent）284 项通过，`npm run check` 退出 0。未调用真实模型；提示词对真实模型行为的效果留待 12.2 验收。
+
+**验证命令：** `node node_modules/vitest/dist/cli.js --run test/agent/system-prompt.test.ts`；`node node_modules/vitest/dist/cli.js --run test/tools test/tool-runtime test/model test/agent`；`npm run check`。
+
+## M4-L：主循环与历史
+
+**范围（2026-11-25）：** 在 `fishcode-m4` 新增 [AgentLoop](src/agent/agent-loop.ts)、[多轮测试](test/agent/agent-loop.test.ts)、[脚本模型](test/helpers/scripted-model.ts)和[内存历史](test/helpers/in-memory-history.ts)。
+
+- 同会话活动 Run 互斥。初始用户消息只追加一次。每轮在已提交历史前放入同一条系统消息，调用上下文管理器后，将消息和结构化工具声明传给模型。
+- 完整的助手工具调用提交后才执行。并行工具事件按完成顺序发布，工具结果和消息按原调用顺序写回，通过 `toolCallId` 配对。
+- 普通工具失败随历史进入下一轮。模型断流、未知副作用和关键历史写入失败会结束 Run。断流后的半成品不入历史，已发生的编辑不重放，未配对的历史在补齐前不再发给模型。
+- 每轮检查默认模型轮次上限。根据可注入的 steer 接口在下一轮前应用补充，正常回答后同步检查并关闭空队列，再保存最终结果。
+
+**验收记录（Windows）：** 六轮用例以脚本模型驱动真实 Read、Edit 和批量工具执行器，在临时工作区完成读取、首次修改、模拟 Bash 检查失败、再次修改、模拟 Bash 检查通过和最终回答。新增 AgentLoop 测试 13 项，联合离线回归 12 个测试文件共 297 项通过，`npm run check` 退出 0。
+
+**接续范围：** M4-C 补齐工具额度、时长检查和主动取消，M4-S 实现实际的补充队列和回执，M4-E 完善事件发布。上下文压缩由 M5 接入，真实会话存储与恢复由 M6 接入，真实模型效果按第 12.2 节独立验收。
+
+**验证命令：** `node node_modules/vitest/dist/cli.js --run test/agent test/tools test/tool-runtime test/model` 和 `npm run check`。
+
+## M4-C：运行限制、主动取消和清理
+
+2026-11-25 在 `fishcode-m4` 增加 [RunControl](src/agent/run-control.ts) 和[假时钟](test/helpers/fake-clock.ts)，通过 [AgentLoop](src/agent/agent-loop.ts) 接入会话级控制。
+
+- 每个活动 Run 有独立的状态、额度计数和取消信号。轮次上限阻止发起下一轮模型请求，时长上限由单调时钟在检查点判定。主动取消可以中止正在等待的操作。
+- 批次准入按请求调用数检查剩余额度。工具通过最终参数校验并启动时才扣额度。整批超额或在派发前取消时，为已提交的调用保留配对的 `not_started` 结果。
+- `cancel(sessionId, runId)` 同步标记停止并触发信号。旧 Run 在已启动操作清理、工具结果写回和最终记录处理期间继续持有会话槽位。完成收尾后释放，旧 runId 无法取消新 Run。
+- 模型超时与工具致命错误在确定后同步报告。首个停止原因保留，工具仍单独记录实际副作用。取消后的最终记录写入失败可在 `error.details.additionalErrors` 查看。
+
+**Windows 离线验收**
+
+- 新增 [RunControl 单测](test/agent/run-control.test.ts) 4 项和 [AgentLoop 集成测试](test/agent/agent-loop.test.ts) 10 项。覆盖假时钟超限、主动取消、已提交调用配对、整批工具额度以及工具清理和最终记录期间的会话互斥。
+- 更新模型和工具回归测试，验证首字超时在资源清理前报告，最终参数校验失败时不会记录工具启动。
+- 联合离线回归 13 个测试文件共 311 项通过，`npm run check` 退出 0。模型测试使用脚本模型或注入本地传输。
+
+验证命令为 `node node_modules/vitest/dist/cli.js --run test/agent test/tools test/tool-runtime test/model` 和 `npm run check`。实际 steer 队列和统一事件发布器分别由 M4-S、M4-E 接续。CLI 取消入口由 M6 接入。
+
 ## 计划修订记录
 
 | 日期 | 修订内容 |
 |---|---|
+| 2026-11-25 | M4-P 改为由 buildSystemPrompt 返回字符串，再由 AgentLoop 包装 SystemMessage。补充工具名校验与固定顺序、平台和 Shell 字面量类型及优先级段。按工具条目格式验收工具清单。 |
 | 2026-11-02 | ToolDefinition 新增可选 readOnly；第 5.3 节补充工具异常、返回值矛盾和未校验参数三行；M2-A 补充根 Schema 与返回值校验；M3-R、M3-W 要求 read 声明 readOnly: true |
 | 2026-10-29 | 按 DeepSeek 官方文档修改 maxOutputTokens 默认值；超时拆分为首字超时与流空闲超时；参数 JSON 解析统一归模块二；新增第 5.3 节错误映射表；新增 M4-P 系统提示词任务；重排章节编号（审查重点并入 4.2，原第 13、14 节改为第 12、13 节）；验收记录迁入本文件 |

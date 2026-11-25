@@ -434,6 +434,8 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 	it("aborts a pending fetch on the first-chunk timeout and clears all timers", async () => {
 		vi.useFakeTimers();
 		let aborted = false;
+		const order: string[] = [];
+		const controller = new AbortController();
 		const fetch = vi.fn<typeof globalThis.fetch>(
 			(_input, init) =>
 				new Promise((_resolve, reject) => {
@@ -441,6 +443,7 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 						"abort",
 						() => {
 							aborted = true;
+							order.push("abort");
 							reject(new DOMException("Aborted", "AbortError"));
 						},
 						{ once: true },
@@ -448,7 +451,18 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 				}),
 		);
 		const result = new DeepSeekClient({ apiKey: "fake", fetch, firstChunkTimeoutMs: 50, streamIdleTimeoutMs: 1000 })
-			.generate(request)
+			.generate(request, {
+				signal: controller.signal,
+				onFailure(error) {
+					order.push(error.code);
+				},
+				onEvent(event) {
+					if (event.type === "model_end") {
+						order.push(event.type);
+						controller.abort();
+					}
+				},
+			})
 			.catch((error) => error);
 		await vi.advanceTimersByTimeAsync(51);
 		expect(await result).toMatchObject({
@@ -457,6 +471,7 @@ describe("DeepSeek cancellation, timeout and no retries", () => {
 			details: { timeoutKind: "first_chunk" },
 		});
 		expect(aborted).toBe(true);
+		expect(order).toEqual(["timeout", "abort", "model_end"]);
 		expect(fetch).toHaveBeenCalledTimes(1);
 		expect(vi.getTimerCount()).toBe(0);
 	});
