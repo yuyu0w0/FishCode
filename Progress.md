@@ -21,7 +21,8 @@
 | M4-P 系统提示词 | 已实现并通过离线验收 | 2026-11-25 | 系统提示词测试 12 项、联合离线回归 284 项通过 |
 | M4-L 主循环与历史 | 已实现并通过离线验收 | 2026-11-25 | AgentLoop 新增测试 13 项，联合离线回归 297 项通过 |
 | M4-C 运行限制、主动取消和清理 | 已实现并通过离线验收 | 2026-11-25 | 新增 14 项测试，联合离线回归 311 项通过 |
-| M4-S、M4-E | 待接续 | — | 实际 steer 队列、回执和统一事件发布器 |
+| M4-S 仅 steer 的输入队列 | 已实现并通过离线验收 | 2026-11-26 | 新增 10 项测试，联合离线回归 321 项通过 |
+| M4-E 统一事件和最终结果 | 已实现并通过离线验收 | 2026-11-26 | 新增 11 项测试，联合离线回归 332 项通过 |
 | M5—M6、集成验收、真实效果验收 | 未开始 | — | — |
 
 ## F0：项目基础、配置与共享协议
@@ -285,6 +286,35 @@
 - 联合离线回归 13 个测试文件共 311 项通过，`npm run check` 退出 0。模型测试使用脚本模型或注入本地传输。
 
 验证命令为 `node node_modules/vitest/dist/cli.js --run test/agent test/tools test/tool-runtime test/model` 和 `npm run check`。实际 steer 队列和统一事件发布器分别由 M4-S、M4-E 接续。CLI 取消入口由 M6 接入。
+
+## M4-S：仅 steer 的输入队列
+
+2026-11-26 在 `fishcode-m4` 新增 [SteerInbox](src/agent/steer-inbox.ts)，在 [AgentLoop](src/agent/agent-loop.ts) 接入实际的每 Run 队列与 `steer(sessionId, runId, content)` 回执。
+
+- 接收入口同步入队。AgentLoop 在安全检查点或收尾时发布 `steer_queued` 并串行写入接收记录。处理队列快照时，先把补充按接收顺序写为用户消息，再读取历史并准备下一轮请求。
+- 最终回答后同步检查队列。队列有输入时继续运行，空队列则先关闭接收，再等待最终记录写入。取消、失败或超限会将未应用的已接收补充写入最终结果。
+- 用户消息 ID 按 `steer:<steerId>` 生成。用户消息已提交但关联记录写入失败时，该消息仍可按 ID 核对。实际队列入口已覆盖停止和收尾拒绝，CLI 草稿保留随 M6-C 接入。
+
+**Windows 离线验收**
+
+- 新增 [队列单测](test/agent/steer-inbox.test.ts) 2 项和 [AgentLoop 集成测试](test/agent/agent-loop.test.ts) 8 项，并将最终回答期间接收补充的既有用例切换到真实队列。集成测试直接断言下一轮模型请求中的消息顺序和次数，并验证收尾拒绝、未应用补充与写入失败边界。
+- Agent 专项 49 项通过，联合离线回归 14 个文件共 321 项通过，`npm run check` 退出 0。
+
+联合回归命令为 `node node_modules/vitest/dist/cli.js --run test/agent test/tools test/tool-runtime test/model`。
+
+## M4-E：统一事件和最终结果
+
+2026-11-26 在 `fishcode-m4` 新增 [EventPublisher](src/agent/event-publisher.ts)，由 AgentLoop 为每个 Run 单独创建。
+
+- 发布器同步分配 `seq` 并复制事件负载，再按入队顺序异步交给观察者。观察者抛错、拒绝或超过默认 1 秒的等待上限时记录诊断，模型、工具和历史写入继续按各自的控制逻辑运行。
+- 工具通过最终参数校验并实际启动时产生 `tool_start`。并行工具的结束事件保留完成顺序，历史中的工具结果仍按原调用顺序提交。
+- AgentLoop 在最终历史写入完成或报告写入失败后，将最终 `RunResult` 随 `run_end` 入队，同时关闭发布器。迟到的回调会被忽略，已经入队的事件始终携带所属 Run 的 `runId`。调用方可以先收到运行结果，观察者随后收到结束事件。
+- 发布器接受压缩事件协议。实际压缩与事件源由 M5-I 接入。
+
+**Windows 离线验收**
+
+- 新增 [事件发布器单测](test/agent/events.test.ts) 4 项和 [AgentLoop 集成测试](test/agent/agent-loop.test.ts) 7 项。覆盖并发事件顺序、观察者异常和阻塞、负载隔离、工具实际启动、旧 Run 回调，以及正常、失败、取消和超限路径的结束记录。
+- 联合离线回归 15 个文件共 332 项通过，`npm run check` 退出 0。回归命令为 `node node_modules/vitest/dist/cli.js --run test/agent test/tools test/tool-runtime test/model`。
 
 ## 计划修订记录
 

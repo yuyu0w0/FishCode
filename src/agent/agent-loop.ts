@@ -3,14 +3,16 @@ import { RUN_DEFAULTS } from "../config/defaults.ts";
 import { type ModelClient, ModelRequestError, type ModelResponse } from "../model/types.ts";
 import type { ContextManager } from "../shared/context.ts";
 import type { AppError, ErrorCode, StopReason } from "../shared/errors.ts";
-import type { AgentEvent, EventSink } from "../shared/events.ts";
+import type { EventSink } from "../shared/events.ts";
 import type { Message, ModelFinishReason, SystemMessage, TokenUsage } from "../shared/messages.ts";
-import type { Clock, RunLimits, RunResult, RunState, SteerMessage } from "../shared/runs.ts";
+import type { Clock, RunLimits, RunResult, RunState, SteerMessage, SteerReceipt } from "../shared/runs.ts";
 import type { HistoryStore, SessionEntry } from "../shared/sessions.ts";
 import type { ToolResult } from "../shared/tools.ts";
 import { type executeBatch, notStartedResult } from "../tool-runtime/execute-batch.ts";
 import type { ToolRegistry } from "../tool-runtime/registry.ts";
+import { type EventObserverFailure, EventPublisher } from "./event-publisher.ts";
 import { RunControl } from "./run-control.ts";
+import { SteerInbox } from "./steer-inbox.ts";
 
 export interface AgentLoopDependencies {
 	readonly model: ModelClient;
@@ -19,17 +21,15 @@ export interface AgentLoopDependencies {
 	readonly context: ContextManager;
 	readonly history: HistoryStore;
 	readonly events: EventSink;
+	readonly onEventObserverError?: (failure: EventObserverFailure) => void | Promise<void>;
 	readonly clock: Clock;
 	readonly limits?: RunLimits;
 	readonly systemPrompt: string;
-	readonly openSteerInbox?: (sessionId: string, runId: string) => AgentSteerInbox;
 }
 
-export interface AgentSteerInbox {
-	/** 同步取出当前补充消息，按接收顺序返回。 */
-	takePending(): readonly SteerMessage[];
-	/** 同步关闭接收，并取出剩余未应用消息。 */
-	close(): readonly SteerMessage[];
+interface ActiveRun {
+	readonly control: RunControl;
+	readonly steerInbox: SteerInbox;
 }
 
 export interface AgentRunInput {
@@ -147,19 +147,41 @@ function addTokens(previous: number | null, current: number | null): number | nu
 
 export class AgentLoop {
 	private readonly dependencies: AgentLoopDependencies;
-	private readonly activeSessions = new Map<string, RunControl>();
+	private readonly activeSessions = new Map<string, ActiveRun>();
 
 	constructor(dependencies: AgentLoopDependencies) {
 		this.dependencies = dependencies;
 	}
 
 	getRunState(sessionId: string): RunState | null {
-		return this.activeSessions.get(sessionId)?.state ?? null;
+		return this.activeSessions.get(sessionId)?.control.state ?? null;
 	}
 
 	cancel(sessionId: string, runId: string): boolean {
-		const active = this.activeSessions.get(sessionId);
+		const active = this.activeSessions.get(sessionId)?.control;
 		return active?.runId === runId && active.cancel();
+	}
+
+	steer(sessionId: string, runId: string, content: string): SteerReceipt {
+		const steerId = randomUUID();
+		const active = this.activeSessions.get(sessionId);
+		if (!active || active.control.runId !== runId) {
+			return { steerId, runId: null, accepted: false, rejectReason: "no_active_run" };
+		}
+		const { status } = active.control.state;
+		if (status !== "running") {
+			return {
+				steerId,
+				runId,
+				accepted: false,
+				rejectReason: status === "stopping" ? "run_stopping" : "run_finishing",
+			};
+		}
+		const steer = Object.freeze({ steerId, content, receivedAt: this.dependencies.clock.nowIso() });
+		if (!active.steerInbox.enqueue(steer)) {
+			return { steerId, runId, accepted: false, rejectReason: "run_finishing" };
+		}
+		return { steerId, runId, accepted: true, rejectReason: null };
 	}
 
 	async run(input: AgentRunInput): Promise<RunResult> {
@@ -174,18 +196,19 @@ export class AgentLoop {
 		}
 		const { clock, limits = RUN_DEFAULTS } = this.dependencies;
 		const control = new RunControl(sessionId, randomUUID(), limits, clock);
-		this.activeSessions.set(sessionId, control);
+		const active = { control, steerInbox: new SteerInbox() };
+		this.activeSessions.set(sessionId, active);
 		try {
-			return await this.runActive(input, control);
+			return await this.runActive(input, active);
 		} finally {
 			control.finish();
-			if (this.activeSessions.get(sessionId)?.runId === control.runId) this.activeSessions.delete(sessionId);
+			if (this.activeSessions.get(sessionId) === active) this.activeSessions.delete(sessionId);
 		}
 	}
 
 	private async runActive(
 		{ sessionId, workspaceRoot, prompt }: AgentRunInput,
-		control: RunControl,
+		{ control, steerInbox }: ActiveRun,
 	): Promise<RunResult> {
 		const {
 			model,
@@ -194,25 +217,31 @@ export class AgentLoop {
 			context,
 			history,
 			events,
+			onEventObserverError,
 			clock,
 			systemPrompt,
-			openSteerInbox,
 		} = this.dependencies;
 		const { runId, startedAt, signal, limits } = control;
+		const publisher = new EventPublisher({
+			sessionId,
+			runId,
+			clock,
+			sink: events,
+			...(onEventObserverError ? { onObserverError: onEventObserverError } : {}),
+		});
+		const { publish } = publisher;
 		const systemMessage: SystemMessage = {
 			role: "system",
 			messageId: "system",
 			content: systemPrompt,
 			createdAt: startedAt,
 		};
-		const tools = registry.getModelTools();
 		const toolResults: ToolResult[] = [];
-		const pendingSteers: SteerMessage[] = [];
-		let steerInbox: AgentSteerInbox | undefined;
+		let pendingSteers: SteerMessage[] = [];
+		const queuedWritesAttempted = new Set<string>();
 		let finalMessageId: string | null = null;
 		let modelFinishReason: ModelFinishReason | null = null;
 		let modelAttemptCount = 0;
-		let seq = 0;
 		let usage: TokenUsage = {
 			inputTokens: null,
 			outputTokens: null,
@@ -261,24 +290,19 @@ export class AgentLoop {
 			}
 		}
 
-		async function publish(event: EventBody<AgentEvent>): Promise<void> {
-			try {
-				await events.publish({ ...event, sessionId, runId, seq: ++seq, timestamp: clock.nowIso() });
-			} catch {
-				// 观察者异常不能覆盖历史或中断执行。
-			}
-		}
-
-		function closeSteerInbox(): void {
-			const inbox = steerInbox;
-			steerInbox = undefined;
-			if (inbox) pendingSteers.push(...inbox.close());
+		async function recordQueuedSteer(steer: SteerMessage): Promise<void> {
+			if (queuedWritesAttempted.has(steer.steerId)) return;
+			// 写入失败时在 RunResult 保留该补充，避免收尾时重复追加接收记录。
+			queuedWritesAttempted.add(steer.steerId);
+			const payload = { steer };
+			publish({ type: "steer_queued", payload });
+			await append({ type: "steer_queued", payload });
 		}
 
 		try {
-			steerInbox = openSteerInbox?.(sessionId, runId);
 			await append({ type: "run_start", payload: { limits } });
-			await publish({ type: "run_start", payload: { limits } });
+			publish({ type: "run_start", payload: { limits } });
+			const tools = registry.getModelTools();
 			assertCompleteToolMessages((await readSnapshot()).messages);
 			await append({
 				type: "message_committed",
@@ -286,18 +310,22 @@ export class AgentLoop {
 			});
 
 			while (!control.checkNextTurn()) {
-				pendingSteers.push(...(steerInbox?.takePending() ?? []));
+				pendingSteers = steerInbox.takePending();
 				let steer = pendingSteers[0];
 				while (steer && !control.checkpoint()) {
-					const messageId = randomUUID();
+					await recordQueuedSteer(steer);
+					if (control.checkpoint()) break;
+					// 用户消息已提交时，即使应用标记写入失败，也能按稳定 ID 识别。
+					const messageId = `steer:${steer.steerId}`;
 					await append({
 						type: "message_committed",
 						payload: { message: { role: "user", messageId, createdAt: steer.receivedAt, content: steer.content } },
 					});
 					pendingSteers.shift();
+					queuedWritesAttempted.delete(steer.steerId);
 					const payload = { steerId: steer.steerId, messageId };
 					await append({ type: "steer_applied", payload });
-					await publish({ type: "steer_applied", payload });
+					publish({ type: "steer_applied", payload });
 					steer = pendingSteers[0];
 				}
 				const snapshot = await readSnapshot();
@@ -312,7 +340,7 @@ export class AgentLoop {
 				if (control.checkpoint()) break;
 
 				const turnIndex = control.state.turnCount + 1;
-				await publish({ type: "turn_start", payload: { turnIndex } });
+				publish({ type: "turn_start", payload: { turnIndex } });
 				let finalCandidate: string | null = null;
 				try {
 					if (control.checkpoint()) break;
@@ -362,7 +390,12 @@ export class AgentLoop {
 								{
 									onEvent: publish,
 									onUpdate: publish,
-									hooks: { onToolStart: () => control.recordToolStart() },
+									hooks: {
+										onToolStart(call) {
+											control.recordToolStart();
+											publish({ type: "tool_start", payload: call });
+										},
+									},
 									onStop: (error, unknown) => recordStop(batchFailure(error, unknown)),
 								},
 							);
@@ -377,7 +410,7 @@ export class AgentLoop {
 						}
 						toolResults.push(...outcomes);
 						for (const result of outcomes) {
-							if (stop) await publish({ type: "tool_end", payload: { result } });
+							if (stop) publish({ type: "tool_end", payload: { result } });
 							await append({ type: "tool_end", payload: { result } });
 							await append({
 								type: "message_committed",
@@ -396,15 +429,12 @@ export class AgentLoop {
 				} catch (cause) {
 					recordStop(cause);
 				} finally {
-					await publish({ type: "turn_end", payload: { turnIndex, finishReason: modelFinishReason } });
+					publish({ type: "turn_end", payload: { turnIndex, finishReason: modelFinishReason } });
 				}
 
 				if (control.checkpoint()) break;
-				if (finalCandidate !== null) {
-					// 检查队列和关闭接收之间没有 await，避免收尾时接收的补充被遗漏。
-					pendingSteers.push(...(steerInbox?.takePending() ?? []));
-					if (pendingSteers.length > 0) continue;
-					control.beginClosing();
+				if (finalCandidate !== null && !steerInbox.hasPending) {
+					// 跳出循环后直接关闭接收，队列检查与关闭之间没有 await。
 					finalMessageId = finalCandidate;
 					break;
 				}
@@ -413,10 +443,13 @@ export class AgentLoop {
 			recordStop(cause);
 		}
 		control.beginClosing();
-		try {
-			closeSteerInbox();
-		} catch (cause) {
-			recordStop(cause);
+		const unappliedSteers = [...pendingSteers, ...steerInbox.close()];
+		for (const steer of unappliedSteers) {
+			try {
+				await recordQueuedSteer(steer);
+			} catch (cause) {
+				recordStop(cause);
+			}
 		}
 
 		let result: RunResult = {
@@ -429,7 +462,7 @@ export class AgentLoop {
 			usageIncomplete: modelAttemptCount === 0 || usageIncomplete,
 			modelAttemptCount,
 			toolResults,
-			unappliedSteers: pendingSteers,
+			unappliedSteers,
 			error: control.resultError,
 			startedAt,
 			finishedAt: clock.nowIso(),
@@ -441,7 +474,7 @@ export class AgentLoop {
 			recordStop(cause);
 			result = { ...result, stopReason: control.stopping?.stopReason ?? result.stopReason, error: control.resultError };
 		}
-		await publish({ type: "run_end", payload: { result } });
+		publisher.finish(result);
 		return result;
 	}
 }

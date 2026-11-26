@@ -19,7 +19,7 @@ export interface ToolCallHooks {
 		context: ToolExecutionContext,
 	) => BeforeToolCallDecision | Promise<BeforeToolCallDecision>;
 	/** 最终参数校验通过后、同步进入工具实现前记录启动。 */
-	readonly onToolStart?: () => void;
+	readonly onToolStart?: (call: Pick<PreparedToolCall, "toolCallId" | "toolName">) => void;
 	readonly afterToolCall?: (result: ToolResult, context: ToolExecutionContext) => void | Promise<void>;
 }
 
@@ -151,7 +151,12 @@ export async function executePreparedToolCall(
 	const startedAt = new Date().toISOString();
 	let result: ToolResult;
 	try {
-		const output = await tool.execute(call.arguments, context, hooks.onToolStart);
+		const { onToolStart } = hooks;
+		const output = await tool.execute(
+			call.arguments,
+			context,
+			onToolStart ? () => onToolStart({ toolCallId: call.toolCallId, toolName: call.toolName }) : undefined,
+		);
 		// Error 子类的自定义字段不能由 structuredClone 保留，先投影为共享错误协议。
 		const error = output.error;
 		result = {
