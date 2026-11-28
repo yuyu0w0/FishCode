@@ -23,7 +23,8 @@
 | M4-C 运行限制、主动取消和清理 | 已实现并通过离线验收 | 2026-11-25 | 新增 14 项测试，联合离线回归 311 项通过 |
 | M4-S 仅 steer 的输入队列 | 已实现并通过离线验收 | 2026-11-26 | 新增 10 项测试，联合离线回归 321 项通过 |
 | M4-E 统一事件和最终结果 | 已实现并通过离线验收 | 2026-11-26 | 新增 11 项测试，联合离线回归 332 项通过 |
-| M5—M6、集成验收、真实效果验收 | 未开始 | — | — |
+| M5-T TokenEstimator 子任务 | 已实现并通过离线验收 | 2026-11-28 | 混合估算与 usage 基准；新增 60 项测试，联合回归 392 项通过 |
+| M5-T 上下文组装/消息分组、M5-C/I、M6、集成验收、真实效果验收 | 未开始 | — | 估算器尚未接入 ContextManager 或 AgentLoop |
 
 ## F0：项目基础、配置与共享协议
 
@@ -316,10 +317,77 @@
 - 新增 [事件发布器单测](test/agent/events.test.ts) 4 项和 [AgentLoop 集成测试](test/agent/agent-loop.test.ts) 7 项。覆盖并发事件顺序、观察者异常和阻塞、负载隔离、工具实际启动、旧 Run 回调，以及正常、失败、取消和超限路径的结束记录。
 - 联合离线回归 15 个文件共 332 项通过，`npm run check` 退出 0。回归命令为 `node node_modules/vitest/dist/cli.js --run test/agent test/tools test/tool-runtime test/model`。
 
+## M5-T：TokenEstimator 子任务
+
+2026-11-28 在 `fishcode-m5` 新增 [估算器](src/context/token-estimator.ts)、[测试](test/context/token-estimator.test.ts)和[实验夹具](test/fixtures/context/token-estimation.json)。本次只完成估算器；M5-T 的上下文组装、预算检查与消息分组，以及 M5-C/I 的摘要和 Loop 接线仍待实现。
+
+**实现方案：**
+
+- 固定混合公式为 `ceil((6 × Han码点数 + 3 × 其他码点数) / 10)`，按 Unicode 码点遍历；不 trim、不改换行、不做规范化。使用整数权重避免浮点取整误差；不提供可替换 tokenizer 接口，不新增依赖。
+- `estimateTextTokens` 估算文本；`estimateMessageTokens` 汇总正文、助手思考、全部工具名称及原始参数后一次取整。工具结果和摘要按消息正文计入。工具声明只序列化模型可见的 name/description/parameters 结构，不统计执行函数与运行时字段。
+- `TokenEstimator.estimate` 返回总量、来源、usage 基准和估算增量。`observe` 接收正常且完整的主请求响应，以单次 `inputTokens + outputTokens` 建立基准，不再累加 cacheHit/cacheMiss，也不使用 Run 累计用量。调用方必须在助手消息提交后传入对应的原始请求快照；快照尚不含该响应。
+- 基准保存覆盖消息数、末条助手 ID、SHA-256 前缀指纹及用量，不缓存历史正文。指纹绑定会话、checkpoint、模型、思考配置、工具声明和消息内容。前缀匹配时只估算新增工具结果、用户/steer 等尾部消息；旧内容、参数、关联 ID、schema 或配置变化后全量回退。
+- `invalidate` 用于成功压缩后的显式失效。摘要请求始终全量估算且不计工具声明，摘要响应不覆盖主请求基准；失败、截断和缺失/非法 usage 也不覆盖有效基准。压缩后需等待新的主请求响应建立新基准。
+- 思考文本始终估入，即使当前适配器在没有工具声明时省略它。消息角色、工具关联 ID 和聊天模板分隔符等协议开销没有另设固定估值。usage 是已完成请求的提供方计数，`usage-plus-tail` 仍是下一请求的近似，不能标记成精确计数。
+
+**本地分词实验及选型依据：**
+
+本次实现复用此前同日实验的原文与分词计数，并以实际 TypeScript 实现核对全部 58 条文本，结果全部一致。实验使用 `E:\deepseek_v4_tokenizer\deepseek_v4_tokenizer`，通过 `AutoTokenizer.from_pretrained(..., local_files_only=True, trust_remote_code=False)` 加载，以 `encode(text, add_special_tokens=False)` 作为文本实际 token 数；同时核对 `tokenizers.Tokenizer.from_file` 的编码结果。两条路径使用相同后端，交叉检查只验证加载一致性。
+
+- 环境：Python 3.13.2、transformers 5.24.1、tokenizers 0.23.3；随机种子 20261128。
+- tokenizer.json SHA-256：`89085f12ef79460ac5f66d1119325ddfc694b4ab209d80bbd81d35f081dc9614`。
+- tokenizer_config.json SHA-256：`841f8cf146e3f0ad1082594a31f68ecf7608c20467ef355081333d85bbaeb1cb`。
+- 58 条样本由 17 条实际 FishCode 材料、17 条合成常规场景、5 条中文比例控制、12 条压力和 7 条边界样本组成；另有 3 条长文本放大实验。合成段落存在重复，样本不代表生产流量分布，未据此拟合系数。
+- 对照算法为 `ceil(JS UTF-16 length / 4)`。混合方案中“其他码点一律按 0.3”是工程约定，官方中英文近似不构成对 emoji、其他语言等的保证。
+
+34 条常规样本（17 条实际材料 + 17 条合成场景）的实际 token 合计 27197：
+
+| 指标 | 直接 /4 | 混合方案 |
+|---|---:|---:|
+| 估算合计 | 20681 | 27421 |
+| 加权绝对误差 | 27.19% | 13.49% |
+| 平均绝对百分比误差 | 28.73% | 18.43% |
+| 合计有符号误差 | -23.96% | +0.82% |
+| 低估样本 | 28/34 | 13/34 |
+| 低估超过 10% | 26/34 | 7/34 |
+| 最大低估比例 | 64.55% | 34.45% |
+
+加权绝对误差为 `sum(abs(估算 - 实际)) / sum(实际)`，不会让高低估相互抵消；平均绝对百分比误差逐样本等权。全部 57 条非空样本的加权绝对误差分别为 46.93% 和 36.44%；12 条压力样本分别为 69.88% 和 64.12%。空串实际和估算均为 0，不参与百分比统计。
+
+| 代表文本 | 本地分词实际 | 直接 /4 | 混合方案 |
+|---|---:|---:|---:|
+| FishCode 系统提示词 | 996 | 498 | 885 |
+| read 工具声明 | 153 | 121 | 162 |
+| read.ts 源码 | 1605 | 1336 | 1658 |
+| 中文正文 | 328 | 149 | 345 |
+| 中文思考 | 760 | 340 | 774 |
+| 滚动摘要 | 396 | 182 | 366 |
+| 英文正文 | 309 | 429 | 515 |
+| 密集数字 JSON | 2040 | 1184 | 1421 |
+| 随机 Base64 | 2873 | 1024 | 1229 |
+| 生僻汉字 | 2160 | 280 | 528 |
+
+长文本中的中文 FAQ ×20、日志 ×5、Base64 ×8，混合方案分别低估 10310、2424、13153 token，因此固定 2048 余量不足以保证不超窗。采用混合方案是因为本组中文/代码场景误差较小，不代表每种文本都更准确。未采用额外 Unicode 字节补偿方案，也不保留运行时切换 tokenizer 的扩展接口。
+
+usage 与压缩实验使用离线模拟，未调用 API：基准 2370，加上实际 934 token 的新中文工具结果，实际总量 3304；usage 加 /4 得 2744，usage 加混合估算得 3026。压缩后的模拟新上下文实际 1848，重新全量估算为 /4 的 1224、混合的 1861；压缩前基准必须失效，摘要调用用量不能直接成为新主上下文基准。
+
+完整实验原文、逐条结果、哈希和报告保存在 `C:\Users\lenovo\.codex\visualizations\2026\11\27\01a21b7e-f82b-77c2-9264-29fc3a277479\token-study-20261128\` 的 cases.json、results.json、verification.json 和 report.txt。仓库夹具冻结其中 10 条文本及实际分词、混合估算、直接 /4 三组计数；覆盖中文、英文、思考、摘要、schema、代码、数字 JSON、Base64、生僻字和官方短例，默认测试不需要上述外部目录或 Python。
+
+**实验边界：** 本地 chat_template 在实验中忽略 tools 和 reasoning_content，不能据此精确计算线上完整请求。简单模板例子的正文合计 12、渲染后 17 也不能推广成固定消息开销。tokenizer 配置中的 model_max_length=16384 不作为在线模型窗口依据。预算与安全余量仍由后续 ContextManager 实现，服务端超窗沿用 context_error 策略；当前估算器不保证请求一定能进入窗口。
+
+**Windows 离线验收：**
+
+- 先写测试并确认因估算器模块不存在而失败，再实现。新增 60 项测试覆盖码点、空白、逐消息取整、系统/历史/思考/工具字段、usage 增量、缓存不重复计算、模型/会话/schema/历史变化、摘要隔离、显式失效和非法响应。
+- 10 条固定实验回归验证实现与实验一致；比较断言同时保留中文改善、Base64 明显低估及英文高估的证据，不把粗估包装成精确计数。
+- 估算器专项 60 项通过；联合离线回归 16 个测试文件共 392 项通过；`npm run check` 退出 0，Biome 检查 56 个文件，TypeScript 无错误。另用临时脚本核对原实验全部 58 条文本，混合估算全部一致。
+- 验证命令：`node node_modules/vitest/dist/cli.js --run test/context/token-estimator.test.ts`；`node node_modules/vitest/dist/cli.js --run test/context test/agent test/model test/tool-runtime test/tools`；`npm run check`。
+- 未运行真实模型 API、构建或 Git 提交；本次结果不代表 M5-T 整体、压缩或 Loop 集成已经完成。
+
 ## 计划修订记录
 
 | 日期 | 修订内容 |
 |---|---|
+| 2026-11-28 | M5-T 固定采用 Han 0.6 / 其他码点 0.3 的混合估算与有效单次主请求 usage 基准，移除可替换 tokenizer 方向；明确文本/消息/schema 计数、前缀失效与摘要隔离。新增离线实验夹具和误差证据，仅完成估算器子任务；M5-I 补充实际请求快照、observe 与 checkpoint 失效的接线要求。 |
 | 2026-11-25 | M4-P 改为由 buildSystemPrompt 返回字符串，再由 AgentLoop 包装 SystemMessage。补充工具名校验与固定顺序、平台和 Shell 字面量类型及优先级段。按工具条目格式验收工具清单。 |
 | 2026-11-02 | ToolDefinition 新增可选 readOnly；第 5.3 节补充工具异常、返回值矛盾和未校验参数三行；M2-A 补充根 Schema 与返回值校验；M3-R、M3-W 要求 read 声明 readOnly: true |
 | 2026-10-29 | 按 DeepSeek 官方文档修改 maxOutputTokens 默认值；超时拆分为首字超时与流空闲超时；参数 JSON 解析统一归模块二；新增第 5.3 节错误映射表；新增 M4-P 系统提示词任务；重排章节编号（审查重点并入 4.2，原第 13、14 节改为第 12、13 节）；验收记录迁入本文件 |

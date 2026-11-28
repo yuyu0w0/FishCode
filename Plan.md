@@ -659,13 +659,37 @@ M4-C 接续工具额度、时长检查和主动取消。M4-S 接入实际的 ste
 - [ ] 实现 ContextManager.prepare；系统提示词（含项目规则）、工具声明、摘要、保留历史都参与预算。
 - [ ] 输入预算 = contextWindow - 本次请求实际 maxOutputTokens（含第 3.1 节按思考模式取值的默认值）- safetyMargin；数值不合法或预算不为正时报配置错误。
 - [ ] 上下文顺序固定为“系统提示词 → 摘要 → 保留历史”，保持前缀稳定以利缓存。
-- [ ] TokenEstimator 支持未来替换；首版保守估算 + 余量，结合提供方用量校准，明确估算不等于精确计数。
-- [ ] 摘要、裁剪或提示改变后使旧前缀用量参考失效，不能累加旧请求 totalTokens 冒充当前精确长度。
+- [x] TokenEstimator 使用固定混合估算：按 Unicode 码点遍历，Script=Han 的汉字权重 0.6，其余码点权重 0.3；整数累加十分之一 token 后向上取整。不提供 tokenizer 替换接口，不增加 Python 或分词依赖。结合最近有效主请求 usage 与新增消息估算；估算不是精确计数或保证不低估的上界。
+- [ ] 摘要、裁剪或提示改变后使旧前缀用量参考失效，不能累加旧请求 totalTokens 冒充当前精确长度；估算器本身的失效校验与 M5-I 的实际接线分别验收。
 - [ ] 将助手及全部关联工具结果作为完整交互块；从后向前选择合法保留范围。
 - [ ] 系统提示词和最新尚未响应的用户/steer 原文保留；原始历史不删除。
 - [ ] 保留消息中的 reasoningContent 完整发送，不能只删思考字段节省窗口。
 
 **验收 M5-T：** 混合中文、代码、工具 schema 和思考字段全部计入；切分后没有孤立工具结果；最新 steer 不被丢弃；已有摘要情况下不会重复发送已摘要历史；思考模式与非思考模式的输入预算按各自输出上限计算。
+
+#### M5-T 的 token-estimator 子任务（2026-11-28 确认）
+
+本次只创建 `src/context/token-estimator.ts` 和 `test/context/token-estimator.test.ts`，补充稳定的离线实验夹具；不实现 manager、message-blocks、摘要或 AgentLoop 接线，不修改共享消息协议。
+
+**实验依据：** 2026-11-28 对用户提供的 DeepSeek V4 本地 tokenizer 测试 58 条文本，另有 3 条长文本放大实验。34 条常规样本的加权绝对误差由直接 /4 的 27.19% 降至混合方案的 13.49%；全部 57 条非空样本分别为 46.93% 和 36.44%。混合方案仍会低估随机字符串、生僻字和 emoji，也会高估部分英文。采用固定混合权重，不拟合额外系数；不采纳实验报告中可选的运行时 tokenizer 接口。方法、具体数据及边界见 Progress.md 的 M5-T 记录。
+
+**接口与计数规则：**
+
+- 导出 `estimateTextTokens(text)`、`estimateMessageTokens(message)` 及具体类 `TokenEstimator`，不引入可注入的分词策略接口。
+- `TokenEstimator.estimate(input)` 返回 `tokens`、`source`（`mixed` / `usage-plus-tail`）、`usageTokens`、`estimatedTokens`。`input` 包含 sessionId、checkpointId，以及 ModelRequest 中的 messages、tools、model、thinking、reasoningEffort、purpose；省略模型参数时使用现有默认值。
+- 文本不 trim、不规范化换行、不做 Unicode normalization。每条消息汇总 content、reasoningContent、所有工具调用名称和原始 argumentsJson 的权重后取整；argumentsJson 不再次 JSON.stringify。内部 messageId、createdAt 不计入；思考文本始终计入，是对无工具时适配器省略该字段的保守处理，不删除或改写原消息。
+- 工具声明转换为模型可见的 function/name/description/parameters 结构，逐声明序列化后估算；执行函数和运行时字段不参与。摘要请求不计工具声明，始终全量估算。
+- `observe(input, response)` 只接受已正常结束、结构完整且 usage 完整合法的单次主请求；调用方必须在完整助手消息提交后调用，input 是对应请求的发送快照，尚不含这条响应。基准使用 inputTokens + outputTokens，不重复加缓存输入，不使用 Run 累计用量。
+- 基准只保存会话、checkpoint、覆盖消息数、末条助手 messageId、模型/思考配置与模型可见前缀的指纹及用量。`estimate` 只有匹配这些信息才使用基准加后续消息估算；旧正文、思考、调用参数/ID、工具声明、模型、系统提示词或 checkpoint 变化后全量回退。内部时间戳改变不使基准失效。
+- `invalidate()` 显式清空基准。摘要响应、失败响应、缺失/非法用量不替换有效主请求基准。一个估算器实例由一个会话持有，同时检查 sessionId 防止误用。
+- 输入预算与安全余量由 ContextManager 处理。2048 固定余量不能覆盖所有长文本误差；超限按既有 context_error 策略处理，不自动改用 tokenizer、不追加未经实验支持的补偿系数。
+- 全量估算未另加消息角色、工具关联 ID、聊天模板分隔符等协议开销；有效 usage 基准包含已发生请求的提供方计数，但基准加尾部仍只是下一次请求的近似。不得把本地纯文本分词结果当作完整 API prompt_tokens。
+
+**执行与验收：**
+
+- [x] 先写文本、消息/工具覆盖、usage 增量、前缀失效、跨会话、摘要隔离和异常用量测试，运行确认失败后实现。
+- [x] 用固定文本与本地官方 tokenizer 已记录的计数构造实验回归，比较混合方案与直接 /4，保留明显低估和英文高估案例；默认测试不依赖外部 tokenizer 目录或在线 API。
+- [x] 运行 `node node_modules/vitest/dist/cli.js --run test/context/token-estimator.test.ts`、相关离线回归和 `npm run check`，将算法变更、实验方法/误差/局限及实际验证结果写入 Progress.md。未经要求不提交 Git。
 
 ### M5-C：结构化滚动摘要
 
@@ -691,6 +715,7 @@ M4-C 接续工具额度、时长检查和主动取消。M4-S 接入实际的 ste
 **修改文件：** src/agent/agent-loop.ts、src/context/manager.ts；补充 manager.test.ts 和 agent-loop.test.ts。
 
 - [ ] 在消息配对完成的检查点调用 prepare，摘要使用固定 history version。
+- [ ] 将本次实际模型参数和工具声明交给估算器；正常助手消息提交后用对应请求快照调用 observe，成功提交新 checkpoint 后 invalidate；不得把摘要响应或 Run 累计 usage 当作主请求基准。
 - [ ] 新 checkpoint 成功写入 HistoryStore 后才用于后续请求；原始日志仍保留。
 - [ ] 摘要期间 steer 入队；Loop 在后续安全检查点应用后重新组装和检查预算，不修改正在生成的旧前缀。
 - [ ] 摘要支持同一个 Run 的手动取消；总 Run 时长仍在返回后检查，不加到期计时器。
