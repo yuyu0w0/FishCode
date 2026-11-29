@@ -100,7 +100,7 @@ SDK 的 DeepSeek 扩展字段不能靠猜测：以安装后的实际声明为准
 | maxDurationMs | 600000，只在检查点判断 |
 | contextSafetyMarginTokens | 2048 |
 | keepRecentTokens / summaryMaxOutputTokens | 20000 / 2048；按可用预算校验 |
-| maxSummaryCallsPerPrepare | 4；一次上下文准备最多发起四次逻辑摘要调用 |
+| maxSummaryCallsPerPrepare | 预留字段。当前每次压缩最多发起一次摘要请求 |
 | 状态目录 | 用户目录下 .fishcode，可由 FISHCODE_HOME 覆盖 |
 
 不设置覆盖整个流的总请求超时：长推理只要持续产生分片就不会被客户端中止；两个超时都必须真正中止传输。思考模式下输出预留较大，主请求输入预算按本次请求实际使用的 maxOutputTokens 计算（见 M5-T）。
@@ -240,7 +240,7 @@ FishCode/
 1. 流式参数跨片段、中文字符、混合文本/思考、多工具交错和重复调用 ID：M1 验证完整聚合或拒绝执行。
 2. 取消或超时发生在请求建立、等待首字、流式读取、并发队列或实际写入中：M1-R2、M2-B、M3-E/W、M4-C 验证停止派发、等待清理并记录真实副作用。
 3. Windows 路径、符号链接、CRLF/BOM 和不唯一原文：M3-F、M3-E 验证范围检查及无误替换。
-4. steer 恰好在最终响应、收尾持久化或摘要生成期间到达，且摘要材料自身超过窗口：M4-S、M5-C/I 验证输入接收边界、分段预算与消息完整性。
+4. steer 恰好在最终响应、收尾持久化或摘要生成期间到达，且摘要材料自身超过窗口。M4-S、M5-C/I 验证输入接收边界、单次摘要预算与消息完整性。
 5. JSONL 尾部半行、版本不兼容和未完成修改的恢复：M6-J、M6-R 验证可诊断恢复与禁止自动重放。
 
 ## 5. 共享协议与配置约定
@@ -656,20 +656,24 @@ M4-C 接续工具额度、时长检查和主动取消。M4-S 接入实际的 ste
 
 **创建文件：** src/context/manager.ts、token-estimator.ts、message-blocks.ts；test/context/token-estimator.test.ts、message-blocks.test.ts、manager.test.ts。
 
-- [ ] 实现 ContextManager.prepare；系统提示词（含项目规则）、工具声明、摘要、保留历史都参与预算。
-- [ ] 输入预算 = contextWindow - 本次请求实际 maxOutputTokens（含第 3.1 节按思考模式取值的默认值）- safetyMargin；数值不合法或预算不为正时报配置错误。
-- [ ] 上下文顺序固定为“系统提示词 → 摘要 → 保留历史”，保持前缀稳定以利缓存。
+- [x] 实现 `ContextManager.prepare`，将系统提示词（含项目规则）、工具声明、摘要和保留历史纳入预算。AgentLoop 向 `prepare` 与 `generate` 传递同一组请求参数。
+- [x] 输入预算 = contextWindow - 本次请求实际 maxOutputTokens（含第 3.1 节按思考模式取值的默认值）- safetyMargin。非法数值或非正预算返回 `config_error`。
+- [x] 上下文顺序为“系统提示词 → 摘要 → 已覆盖但尚待响应的用户原文 → 未覆盖历史”。已有摘要以单条标明来源的用户角色消息呈现，覆盖点必须是完整块末尾。
 - [x] TokenEstimator 使用固定混合估算：按 Unicode 码点遍历，Script=Han 的汉字权重 0.6，其余码点权重 0.3；整数累加十分之一 token 后向上取整。不提供 tokenizer 替换接口，不增加 Python 或分词依赖。结合最近有效主请求 usage 与新增消息估算；估算不是精确计数或保证不低估的上界。
-- [ ] 摘要、裁剪或提示改变后使旧前缀用量参考失效，不能累加旧请求 totalTokens 冒充当前精确长度；估算器本身的失效校验与 M5-I 的实际接线分别验收。
-- [ ] 将助手及全部关联工具结果作为完整交互块；从后向前选择合法保留范围。
-- [ ] 系统提示词和最新尚未响应的用户/steer 原文保留；原始历史不删除。
-- [ ] 保留消息中的 reasoningContent 完整发送，不能只删思考字段节省窗口。
+- [x] 用实际组装的请求校验已提供的 usage 基准。摘要检查点或前缀变化时全量重估。实际响应记录和 checkpoint 提交时的显式失效归 M5-I。
+- [x] 将助手调用与全部配对工具结果视为一个完整块，从后向前按预算选择保留范围。切点可位于同一 Run 内的完整块之间，即使当前请求尚无最终回答，较早的工具块也可以整体进入摘要。超预算时返回 `context_error`，并在有候选时给出待压缩前缀的末条消息 ID。M5-C 负责生成摘要。
+- [x] 系统提示词和最近一次最终回答之后的用户消息（含 steer）保留原文，原文只占用一次预算。覆盖边界之前的待响应用户消息既提供给摘要模型作为任务背景，也原样放在主请求的摘要之后。最终回答到来后，这些已覆盖的用户消息由摘要承载。原始历史保持完整。
+- [x] 保留消息中的 `reasoningContent` 原文并计入估算。携带工具声明的请求由 DeepSeek 适配器将该字段映射到 `reasoning_content`。
 
-**验收 M5-T：** 混合中文、代码、工具 schema 和思考字段全部计入；切分后没有孤立工具结果；最新 steer 不被丢弃；已有摘要情况下不会重复发送已摘要历史；思考模式与非思考模式的输入预算按各自输出上限计算。
+**验收 M5-T**覆盖中文、代码、工具 schema 和思考字段的估算，按完整块切分，以及思考模式与非思考模式的输入预算。使用已有摘要时，只补发已覆盖但尚未响应的用户原文。用户输入与 steer 各出现一次，已覆盖的工具结果由摘要承载。
+
+**必留内容的预算限制。** 如果系统提示词、已有摘要、工具声明和待响应用户原文的混合估算已超过预算，`prepare` 返回 `context_error`，候选切点为空。工具块按完整块计入近期保留预算。
+
+**估算口径差异（暂缓处理）。** 前缀匹配时，超预算判定可用有效 usage 加新增消息估算，选择切点仍用纯混合估算。因此可能判定超预算，但按纯混合估算保留了全部消息块，最终返回 `context_error` 且候选切点为空。
 
 #### M5-T 的 token-estimator 子任务（2026-11-28 确认）
 
-本次只创建 `src/context/token-estimator.ts` 和 `test/context/token-estimator.test.ts`，补充稳定的离线实验夹具；不实现 manager、message-blocks、摘要或 AgentLoop 接线，不修改共享消息协议。
+这一子任务交付了 `src/context/token-estimator.ts`、`test/context/token-estimator.test.ts` 和固定离线实验夹具。上下文组装和请求参数接线的验收记录见 Progress.md。
 
 **实验依据：** 2026-11-28 对用户提供的 DeepSeek V4 本地 tokenizer 测试 58 条文本，另有 3 条长文本放大实验。34 条常规样本的加权绝对误差由直接 /4 的 27.19% 降至混合方案的 13.49%；全部 57 条非空样本分别为 46.93% 和 36.44%。混合方案仍会低估随机字符串、生僻字和 emoji，也会高估部分英文。采用固定混合权重，不拟合额外系数；不采纳实验报告中可选的运行时 tokenizer 接口。方法、具体数据及边界见 Progress.md 的 M5-T 记录。
 
@@ -693,35 +697,27 @@ M4-C 接续工具额度、时长检查和主动取消。M4-S 接入实际的 ste
 
 ### M5-C：结构化滚动摘要
 
-**创建文件：** src/context/compactor.ts、summary-prompt.ts；test/context/compactor.test.ts。
+**交付文件**为 `src/context/compactor.ts`、`src/context/summary-prompt.ts`、`test/context/compactor.test.ts` 和 `test/live/run-compactor-smoke.ps1`。
 
-- [ ] 输入超出可用预算时选定旧消息前缀，以“旧摘要 + 新需压缩内容”生成新摘要。
-- [ ] 摘要请求使用 purpose=summary、同一模型、无工具声明、thinking=disabled、maxOutputTokens=summaryMaxOutputTokens。
-- [ ] 材料序列化为普通资料文本，不伪造待执行工具调用；保留命令、退出码和关键错误，限制冗长日志。
-- [ ] 固定摘要字段：目标、约束、已完成/进行中/失败或未验证、关键决策、文件定位、验证证据、下一步。
-- [ ] 为摘要请求单独计算输入预算：contextWindow - summaryMaxOutputTokens - safetyMargin，并计入摘要说明、旧摘要和本段材料；不能沿用主请求的输出预算。
-- [ ] 待压缩前缀过大时，按完整交互块分段，依次执行“已有摘要 + 下一段材料 → 新摘要”。每条源消息只属于一段，覆盖边界连续；一次 prepare 最多四次逻辑摘要调用。
-- [ ] 单个工具结果过大时，对摘要材料保留命令、状态、错误及日志位置并裁剪冗长内容；单个必要用户消息仍无法放入，或四次摘要不足以覆盖目标前缀时，明确返回 context_error，不发送超限请求。
-- [ ] 文件修改和验证状态以工具结果为依据，不能将调用意图或模型自述当作已完成。
-- [ ] 正常且完整、非空、符合结构的摘要才能成为 checkpoint；失败、取消、length 保留旧检查点，错误按第 5.3 节记录。
-- [ ] 摘要成功后重建上下文并再次估算；必要保留内容仍超预算时返回 context_error，不能无限摘要。
-- [ ] 所有分段都成功后才提交新的 checkpoint；中途失败保留原检查点。已发生的各段摘要用量通过事件及错误元数据保留，不能因未提交而漏记。
-- [ ] 摘要中的路径和结论用于定位；实际 edit 前仍以当前读取原文为准。
+- [x] 接收 M5-T 选出的完整块末尾，以“旧摘要 + 尚未覆盖的连续前缀”生成新摘要。该前缀可包含当前 Run 内已配对的工具块。待响应用户消息的原文由主请求保留。
+- [x] 独立计算摘要输入预算 `contextWindow - summaryMaxOutputTokens - safetyMargin`。完整材料估算符合预算时只调用一次模型，超预算返回 `context_error`，且模型调用数为零。
+- [x] 摘要请求使用 `purpose: "summary"`、同一模型、关闭思考、空工具列表和 `summaryMaxOutputTokens`。长工具结果在资料中保留状态、可识别的关键错误和日志位置。
+- [x] 输出验证七个固定段落和段落正文。工具调用、异常结束或截断不得生成草稿。成功时返回覆盖边界、历史版本和 usage。失败时保留可获得的用量。
+- [x] 用户手动运行 `pwsh -NoProfile -File .\test\live\run-compactor-smoke.ps1`，`deepseek-flash` 的单次真实摘要冒烟通过。摘要保留旧约束、失败证据和待办，实测用量见 Progress.md。
 
-**验收 M5-C：** 多次压缩保留约束和未完成任务；摘要失败后旧检查点逐字不变；摘要工具调用或残缺摘要被拒绝；一条巨大必要消息不会导致无限请求。使用超过两个窗口的旧历史夹具，断言每次摘要请求均满足其输入预算、覆盖不重不漏、总逻辑摘要调用不超过四次；超出上限明确失败，原 checkpoint 不变。
+**验收 M5-C**覆盖合法边界上的单次摘要、完整材料超预算时零调用、拒绝残缺或带工具调用的摘要，以及失败后原快照和旧 checkpoint 保持完整。主请求复算和 checkpoint 提交归 M5-I。摘要中的路径和结论用于定位，实际编辑前仍由主任务读取当前原文。
 
 ### M5-I：Loop 集成、取消和检查点提交
 
-**修改文件：** src/agent/agent-loop.ts、src/context/manager.ts；补充 manager.test.ts 和 agent-loop.test.ts。
+**修改文件**包括 `src/agent/agent-loop.ts`、`src/context/manager.ts`、`src/context/compactor.ts` 及相关共享接口。验收用例在 `manager.test.ts` 和 `agent-loop.test.ts`。
 
-- [ ] 在消息配对完成的检查点调用 prepare，摘要使用固定 history version。
-- [ ] 将本次实际模型参数和工具声明交给估算器；正常助手消息提交后用对应请求快照调用 observe，成功提交新 checkpoint 后 invalidate；不得把摘要响应或 Run 累计 usage 当作主请求基准。
-- [ ] 新 checkpoint 成功写入 HistoryStore 后才用于后续请求；原始日志仍保留。
-- [ ] 摘要期间 steer 入队；Loop 在后续安全检查点应用后重新组装和检查预算，不修改正在生成的旧前缀。
-- [ ] 摘要支持同一个 Run 的手动取消；总 Run 时长仍在返回后检查，不加到期计时器。
-- [ ] 每个摘要分段调用前后执行 checkRunLimit；检查点超限时停止后续分段，保留原 checkpoint 和已知用量。
-- [ ] 发布 compaction_start/end，记录前后估算及实际摘要用量。
-- [ ] 首版预先压缩；提供方上下文超限明确失败，自动 compact-and-retry 与手动 /compact 留作后续扩展，不改变模块四的输出截断停止规则。
+- [x] 在消息配对完成的检查点调用 `prepare`。主请求超预算且有合法切点时，按固定 `historyVersion` 生成一次摘要。
+- [x] 正常助手消息提交后，用实际发送的主请求调用 `observe`。每个会话单独持有 usage 基准，新 checkpoint 提交成功后使该会话的旧基准失效。
+- [x] 用独立估算器预览摘要草稿组装出的主请求。复算通过且版本匹配的 checkpoint 写入 `HistoryStore` 后，Loop 重新读取快照。复算或写入失败保留原 checkpoint 和原始历史。
+- [x] 摘要期间 steer 入队，提交后在下一次准备上下文前应用。摘要使用的历史版本保持固定。
+- [x] 摘要使用同一个 Run 的取消信号。在实际发出摘要请求前、收到结果后和提交前调用 `RunControl.checkpoint()`。时长在检查点判断。提交前取消或超限时保留原 checkpoint 和已知用量。
+- [x] 成对发布 `compaction_start/end`，记录前后估算、摘要 usage 和错误。摘要实际请求进入 `modelAttemptCount` 和 Run 用量，主模型 Turn 和工具额度仍按原规则统计。
+- [x] 首版仅在主请求发出前主动压缩。提供方拒绝和输出截断沿原路径结束。自动 compact-and-retry 与手动 `/compact` 留作后续扩展。
 
 **验收 M5-I：** 压缩后下一轮使用新摘要且无重复尾部；压缩期间追加的 steer 后续应用一次；取消不写入半成品检查点；摘要用量进入 Run 汇总。
 

@@ -238,3 +238,13 @@ node .fishcode/deepseek-smoke.ts
 4. 确认出现 content 增量、answer 为 1813、finishReason 为 stop，并记录实际 usage。再设置 DEEPSEEK_THINKING=enabled，分别将 DEEPSEEK_REASONING_EFFORT 改为 low/high/max，每种状态独立运行同一命令。最后将 DEEPSEEK_MODEL 改为 deepseek-v4-pro，分别验证关闭思考和三档强度。短响应可能只有一个增量，不要求固定片段数量。
 5. 开启思考时核查 reasoningContent 增量；按 Ctrl+C 验证主动取消。若错误码为 output_truncated（finishReason=length），说明输出上限耗尽；未设置 DEEPSEEK_MAX_OUTPUT_TOKENS 时已使用官方默认值，可显式调高（最大 393216）后重新运行。若错误码为 timeout，details.timeoutKind 区分首字超时（first_chunk）与流空闲超时（stream_idle）。401 核对 Key，402 核对额度，429 稍后手动重试；客户端不会自动重发。
 6. 结束后执行 `Remove-Item Env:DEEPSEEK_API_KEY` 清除当前终端变量。记录所测模型、模式、强度、结束原因和实际用量；未运行的组合列为未验收。
+
+### 手动验证 M5-C 摘要
+
+在仓库根目录运行下列命令，按提示输入 DeepSeek API Key。脚本用固定合成历史发送一次真实摘要请求，打印摘要、输入预算和实际 usage。默认模型是 `deepseek-flash`，可用 `DEEPSEEK_MODEL` 切换到 `deepseek-v4-pro`。
+
+```powershell
+pwsh -NoProfile -File .\test\live\run-compactor-smoke.ps1
+```
+
+脚本校验摘要结构、命令 `npm run check` 和错误标识 `ERR_CHECKPOINT_MISSING`。查看结果是否同时保留公开接口约束和未完成的修复任务。此脚本独立于默认离线测试运行。

@@ -1,10 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { RUN_DEFAULTS } from "../config/defaults.ts";
-import { type ModelClient, ModelRequestError, type ModelResponse } from "../model/types.ts";
-import type { ContextManager } from "../shared/context.ts";
+import { MODEL_DEFAULTS, RUN_DEFAULTS } from "../config/defaults.ts";
+import type { Compactor } from "../context/compactor.ts";
+import { groupMessageBlocks } from "../context/message-blocks.ts";
+import { type ModelClient, type ModelRequest, ModelRequestError, type ModelResponse } from "../model/types.ts";
+import {
+	type ContextCheckpoint,
+	type ContextManager,
+	ContextPreparationError,
+	type ContextRequest,
+	type ContextResult,
+	type HistorySnapshot,
+} from "../shared/context.ts";
 import type { AppError, ErrorCode, StopReason } from "../shared/errors.ts";
 import type { EventSink } from "../shared/events.ts";
-import type { Message, ModelFinishReason, SystemMessage, TokenUsage } from "../shared/messages.ts";
+import type { ModelFinishReason, SystemMessage, TokenUsage } from "../shared/messages.ts";
 import type { Clock, RunLimits, RunResult, RunState, SteerMessage, SteerReceipt } from "../shared/runs.ts";
 import type { HistoryStore, SessionEntry } from "../shared/sessions.ts";
 import type { ToolResult } from "../shared/tools.ts";
@@ -16,9 +25,11 @@ import { SteerInbox } from "./steer-inbox.ts";
 
 export interface AgentLoopDependencies {
 	readonly model: ModelClient;
+	readonly modelOptions?: Omit<ContextRequest, "tools">;
 	readonly registry: ToolRegistry;
 	readonly executeBatch: typeof executeBatch;
 	readonly context: ContextManager;
+	readonly compactor: Pick<Compactor, "summarize">;
 	readonly history: HistoryStore;
 	readonly events: EventSink;
 	readonly onEventObserverError?: (failure: EventObserverFailure) => void | Promise<void>;
@@ -62,6 +73,22 @@ function operationFailure(code: "context_error" | "persistence_error" | "interna
 	const message = cause instanceof Error ? cause.message : String(cause);
 	return new RunFailure(code, { code, message, retryable: false, details: null });
 }
+
+function contextFailure(cause: unknown): RunFailure {
+	if (cause instanceof RunFailure) return cause;
+	if (cause instanceof ContextPreparationError || cause instanceof ModelRequestError) {
+		return new RunFailure("context_error", cause);
+	}
+	return operationFailure("context_error", cause);
+}
+
+const EMPTY_USAGE: TokenUsage = {
+	inputTokens: null,
+	outputTokens: null,
+	totalTokens: null,
+	cacheHitTokens: null,
+	cacheMissTokens: null,
+};
 
 function modelFailure(error: AppError): RunFailure {
 	switch (error.code) {
@@ -115,28 +142,6 @@ function batchFailure(error: AppError, sideEffectUnknown: boolean): RunFailure {
 			return new RunFailure(error.code, error);
 		default:
 			return new RunFailure("internal_error", error);
-	}
-}
-
-// 写回工具结果时可能中途失败。后续 Run 必须先等会话恢复阶段补齐，再发送历史。
-function assertCompleteToolMessages(messages: readonly Message[]): void {
-	let pending: readonly string[] = [];
-	let next = 0;
-	for (const message of messages) {
-		if (next < pending.length) {
-			if (message.role !== "tool" || message.toolCallId !== pending[next]) break;
-			next++;
-			continue;
-		}
-		if (message.role === "assistant") {
-			pending = message.toolCalls.map((call) => call.toolCallId);
-			next = 0;
-		} else if (message.role === "tool") {
-			throw operationFailure("persistence_error", new Error("历史中有未关联的工具结果"));
-		}
-	}
-	if (next < pending.length) {
-		throw operationFailure("persistence_error", new Error("历史中有未配对的工具调用，需要先核查并恢复会话"));
 	}
 }
 
@@ -212,9 +217,11 @@ export class AgentLoop {
 	): Promise<RunResult> {
 		const {
 			model,
+			modelOptions,
 			registry,
 			executeBatch: dispatch,
 			context,
+			compactor,
 			history,
 			events,
 			onEventObserverError,
@@ -242,13 +249,8 @@ export class AgentLoop {
 		let finalMessageId: string | null = null;
 		let modelFinishReason: ModelFinishReason | null = null;
 		let modelAttemptCount = 0;
-		let usage: TokenUsage = {
-			inputTokens: null,
-			outputTokens: null,
-			totalTokens: null,
-			cacheHitTokens: null,
-			cacheMissTokens: null,
-		};
+		let compactedHistoryVersion: number | null = null;
+		let usage = EMPTY_USAGE;
 		let usageIncomplete = false;
 
 		function recordStop(cause: unknown): void {
@@ -290,6 +292,103 @@ export class AgentLoop {
 			}
 		}
 
+		function checkCompactionLimit(): void {
+			const stop = control.checkpoint();
+			if (!stop) return;
+			throw new RunFailure(
+				stop.stopReason,
+				stop.error ?? {
+					code: "timeout",
+					message: "Run 已达到时长上限，停止上下文压缩",
+					retryable: false,
+					details: { stopReason: stop.stopReason },
+				},
+			);
+		}
+
+		async function compactContext(
+			snapshot: HistorySnapshot,
+			request: ContextRequest,
+			coveredThroughMessageId: string,
+			estimatedInputTokensBefore: number,
+		): Promise<boolean> {
+			if (control.checkpoint()) return false;
+			publish({
+				type: "compaction_start",
+				payload: { historyVersion: snapshot.historyVersion, estimatedInputTokens: estimatedInputTokensBefore },
+			});
+			let summaryUsage = EMPTY_USAGE;
+			let estimatedInputTokensAfter: number | null = null;
+			let checkpointId: string | null = null;
+			let error: AppError | null = null;
+			try {
+				let attempted = false;
+				let draft: Awaited<ReturnType<Compactor["summarize"]>>;
+				try {
+					draft = await compactor.summarize({
+						snapshot,
+						coveredThroughMessageId,
+						model: request.model ?? MODEL_DEFAULTS.model,
+						signal,
+						beforeModelAttempt() {
+							checkCompactionLimit();
+							attempted = true;
+							modelAttemptCount++;
+						},
+					});
+				} catch (cause) {
+					const partial = cause instanceof ModelRequestError ? cause.partial : null;
+					if (partial) {
+						summaryUsage = partial.usage;
+						recordUsage(summaryUsage, partial.usageIncomplete);
+					} else if (attempted) {
+						usageIncomplete = true;
+					}
+					throw cause;
+				}
+				summaryUsage = draft.usage;
+				recordUsage(summaryUsage, draft.usageIncomplete);
+				checkCompactionLimit();
+				const checkpoint: ContextCheckpoint = {
+					checkpointId: randomUUID(),
+					historyVersion: draft.historyVersion,
+					coveredThroughMessageId: draft.coveredThroughMessageId,
+					summary: draft.summary,
+					createdAt: clock.nowIso(),
+				};
+				try {
+					const preview = await context.preview({ ...snapshot, checkpoint }, request, signal);
+					estimatedInputTokensAfter = preview.estimatedInputTokens;
+				} catch (cause) {
+					if (cause instanceof ContextPreparationError && typeof cause.details?.estimatedInputTokens === "number") {
+						estimatedInputTokensAfter = cause.details.estimatedInputTokens;
+					}
+					throw cause;
+				}
+				checkCompactionLimit();
+				try {
+					await history.commitCheckpoint(sessionId, checkpoint);
+				} catch (cause) {
+					throw operationFailure("persistence_error", cause);
+				}
+				checkpointId = checkpoint.checkpointId;
+				context.invalidate(sessionId);
+				return true;
+			} catch (cause) {
+				const stop = control.checkpoint();
+				const failure = contextFailure(cause);
+				error = signal.aborted && cause === signal.reason ? (stop?.error ?? failure.error) : failure.error;
+				if (!stop) throw failure;
+				if (failure.stopReason === "persistence_error") recordStop(failure);
+				return false;
+			} finally {
+				publish({
+					type: "compaction_end",
+					payload: { checkpointId, estimatedInputTokensBefore, estimatedInputTokensAfter, usage: summaryUsage, error },
+				});
+			}
+		}
+
 		async function recordQueuedSteer(steer: SteerMessage): Promise<void> {
 			if (queuedWritesAttempted.has(steer.steerId)) return;
 			// 写入失败时在 RunResult 保留该补充，避免收尾时重复追加接收记录。
@@ -302,8 +401,14 @@ export class AgentLoop {
 		try {
 			await append({ type: "run_start", payload: { limits } });
 			publish({ type: "run_start", payload: { limits } });
-			const tools = registry.getModelTools();
-			assertCompleteToolMessages((await readSnapshot()).messages);
+			const request: ContextRequest = { ...modelOptions, tools: registry.getModelTools() };
+			const prior = await readSnapshot();
+			try {
+				// 工具结果写回可能中途失败，历史补齐前拒绝开启新的交互。
+				groupMessageBlocks(prior.messages);
+			} catch (cause) {
+				throw operationFailure("persistence_error", cause);
+			}
 			await append({
 				type: "message_committed",
 				payload: { message: { role: "user", messageId: randomUUID(), createdAt: startedAt, content: prompt } },
@@ -328,14 +433,30 @@ export class AgentLoop {
 					publish({ type: "steer_applied", payload });
 					steer = pendingSteers[0];
 				}
-				const snapshot = await readSnapshot();
+				const saved = await readSnapshot();
+				const snapshot = { ...saved, messages: [systemMessage, ...saved.messages] };
 				if (control.checkpoint()) break;
-				let prepared: Awaited<ReturnType<ContextManager["prepare"]>>;
+				let prepared: ContextResult;
 				try {
-					prepared = await context.prepare({ ...snapshot, messages: [systemMessage, ...snapshot.messages] }, signal);
+					prepared = await context.prepare(snapshot, request, signal);
 				} catch (cause) {
 					if (signal.aborted && cause === signal.reason) break;
-					throw operationFailure("context_error", cause);
+					const overflow =
+						cause instanceof ContextPreparationError && cause.code === "context_error" ? cause.details : null;
+					const coveredThrough = overflow?.suggestedCoveredThroughMessageId;
+					const estimatedBefore = overflow?.estimatedInputTokens;
+					if (
+						typeof coveredThrough !== "string" ||
+						!coveredThrough ||
+						typeof estimatedBefore !== "number" ||
+						snapshot.historyVersion === compactedHistoryVersion
+					) {
+						throw contextFailure(cause);
+					}
+					if (!(await compactContext(snapshot, request, coveredThrough, estimatedBefore))) break;
+					compactedHistoryVersion = snapshot.historyVersion;
+					// 重新读已提交的快照，先应用摘要期间收到的 steer，再准备主请求。
+					continue;
 				}
 				if (control.checkpoint()) break;
 
@@ -347,12 +468,19 @@ export class AgentLoop {
 					modelFinishReason = null;
 					control.recordTurn();
 					modelAttemptCount++;
+					const mainRequest: ModelRequest = {
+						...request,
+						requestId: randomUUID(),
+						purpose: "agent",
+						messages: prepared.messages,
+					};
 					let response: ModelResponse;
 					try {
-						response = await model.generate(
-							{ requestId: randomUUID(), purpose: "agent", messages: prepared.messages, tools },
-							{ signal, onEvent: publish, onFailure: (error) => recordStop(modelFailure(error)) },
-						);
+						response = await model.generate(mainRequest, {
+							signal,
+							onEvent: publish,
+							onFailure: (error) => recordStop(modelFailure(error)),
+						});
 					} catch (cause) {
 						const partial = cause instanceof ModelRequestError ? cause.partial : null;
 						modelFinishReason = partial?.finishReason ?? null;
@@ -369,6 +497,7 @@ export class AgentLoop {
 
 					const { message } = response;
 					await append({ type: "message_committed", payload: { message } });
+					context.observe(sessionId, prepared.checkpoint?.checkpointId ?? null, mainRequest, response);
 					if (modelFinishReason === "stop") {
 						finalCandidate = message.messageId;
 					} else {

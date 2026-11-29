@@ -5,6 +5,10 @@ import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentLoop, type AgentLoopDependencies } from "../../src/agent/agent-loop.ts";
 import { buildSystemPrompt } from "../../src/agent/system-prompt.ts";
+import { Compactor, type CompactorOptions } from "../../src/context/compactor.ts";
+import { DefaultContextManager } from "../../src/context/manager.ts";
+import { SUMMARY_SECTIONS } from "../../src/context/summary-prompt.ts";
+import { buildDeepSeekRequest } from "../../src/model/deepseek-adapter.ts";
 import { ModelRequestError, type ModelResponse } from "../../src/model/types.ts";
 import { createFileAccess } from "../../src/platform/file-access.ts";
 import { createWorkspace } from "../../src/platform/workspace.ts";
@@ -65,9 +69,11 @@ async function setup(
 	registry?: ToolRegistry,
 	{
 		observe,
+		compactorOptions = { contextWindow: 8_192, contextSafetyMarginTokens: 0 },
 		...runOptions
-	}: Partial<Pick<AgentLoopDependencies, "clock" | "limits" | "onEventObserverError">> & {
+	}: Partial<Pick<AgentLoopDependencies, "clock" | "limits" | "onEventObserverError" | "modelOptions" | "context">> & {
 		observe?: (event: AgentEvent) => void | Promise<void>;
+		compactorOptions?: CompactorOptions;
 	} = {},
 ) {
 	if (!registry) {
@@ -115,7 +121,8 @@ async function setup(
 		model,
 		registry,
 		executeBatch: dispatch,
-		context: { prepare },
+		context: { prepare, preview: prepare, observe: vi.fn(), invalidate: vi.fn() },
+		compactor: new Compactor(model, compactorOptions),
 		history,
 		events: {
 			publish(event) {
@@ -134,7 +141,403 @@ async function waitForRunEnd(events: readonly AgentEvent[], runId: string): Prom
 	await vi.waitFor(() => expect(events.some((event) => event.type === "run_end" && event.runId === runId)).toBe(true));
 }
 
+const compactConfig = { contextWindow: 8_192, contextSafetyMarginTokens: 0 };
+const compactModelOptions = { model: "deepseek-v4-pro", maxOutputTokens: 6_400 } as const;
+const summaryText = SUMMARY_SECTIONS.map(([title]) => `## ${title}\n保留工作证据。`).join("\n\n");
+const summaryUsage = { inputTokens: 450, outputTokens: 90, totalTokens: 540, cacheHitTokens: 0, cacheMissTokens: 450 };
+const summaryReply = { ...reply("summary-reply", [], summaryText), usage: summaryUsage, usageIncomplete: false };
+
+async function setupCompaction(summary: ModelStep, next?: ModelStep, clock?: FakeClock) {
+	await writeFile(target, "原始源码 ".repeat(1_500));
+	const context = new DefaultContextManager(compactConfig);
+	const read = reply("a-read", [call("read-1", "read", { path: "answer.ts" })]);
+	return setup([() => read, summary, ...(next ? [next] : [])], undefined, {
+		context,
+		modelOptions: compactModelOptions,
+		compactorOptions: compactConfig,
+		limits: { maxTurns: 2, maxToolCalls: 1, maxDurationMs: 1_000 },
+		...(clock ? { clock } : {}),
+	});
+}
+
+describe("AgentLoop 上下文压缩", () => {
+	it("摘要材料预检失败时不发摘要请求、也不增加模型尝试数", async () => {
+		await writeFile(target, "原始源码 ".repeat(1_500));
+		const context = new DefaultContextManager(compactConfig);
+		const { loop, runDef, model, history, events } = await setup(
+			[() => reply("a-read", [call("read-1", "read", { path: "answer.ts" })])],
+			undefined,
+			{
+				context,
+				modelOptions: compactModelOptions,
+				compactorOptions: { ...compactConfig, summaryMaxOutputTokens: 8_190 },
+			},
+		);
+		const commit = vi.spyOn(history, "commitCheckpoint");
+		const result = await loop.run(runDef);
+		expect(result).toMatchObject({
+			stopReason: "context_error",
+			modelAttemptCount: 1,
+			usage: { totalTokens: 12 },
+			error: { details: { inputBudgetTokens: 2 } },
+		});
+		expect(model.requests.map(({ purpose }) => purpose)).toEqual(["agent"]);
+		expect(commit).not.toHaveBeenCalled();
+		await waitForRunEnd(events, result.runId);
+		expect(events.filter(({ type }) => type === "compaction_start" || type === "compaction_end")).toMatchObject([
+			{ type: "compaction_start" },
+			{
+				type: "compaction_end",
+				payload: { checkpointId: null, usage: { totalTokens: null }, error: { code: "context_error" } },
+			},
+		]);
+	});
+
+	it("同一个 Run 先摘要再提交 checkpoint，将压缩期间的 steer 应用一次后才发主请求", async () => {
+		const summaryStarted = deferred<void>();
+		const releaseSummary = deferred<void>();
+		const { loop, runDef, model, history, events, dispatch } = await setupCompaction(
+			async (request) => {
+				expect(request).toMatchObject({
+					purpose: "summary",
+					model: "deepseek-v4-pro",
+					thinking: "disabled",
+					tools: [],
+				});
+				summaryStarted.resolve();
+				await releaseSummary.promise;
+				return summaryReply;
+			},
+			async ({ messages }) => {
+				const saved = await history.readSnapshot(runDef.sessionId);
+				expect(saved.checkpoint?.summary).toBe(summaryText);
+				expect(messages.some(({ messageId }) => messageId === "a-read")).toBe(false);
+				expect(messages.filter((message) => message.role === "user" && message.content === runDef.prompt)).toHaveLength(
+					1,
+				);
+				expect(
+					messages.filter((message) => message.role === "user" && message.content === "  保留补充\r\n"),
+				).toHaveLength(1);
+				return reply("done", [], "完成");
+			},
+		);
+		const commit = vi.spyOn(history, "commitCheckpoint");
+		const run = loop.run(runDef);
+		await Promise.race([
+			summaryStarted.promise,
+			run.then((result) => {
+				throw new Error(result.error?.message ?? "没有调用摘要");
+			}),
+		]);
+		const before = await history.readSnapshot(runDef.sessionId);
+		const receipt = loop.steer(runDef.sessionId, loop.getRunState(runDef.sessionId)?.runId ?? "", "  保留补充\r\n");
+		expect(receipt.accepted).toBe(true);
+		expect((await history.readSnapshot(runDef.sessionId)).historyVersion).toBe(before.historyVersion);
+		expect(commit).not.toHaveBeenCalled();
+		releaseSummary.resolve();
+
+		const result = await run;
+		expect(result).toMatchObject({
+			stopReason: "model_stop",
+			modelFinishReason: "stop",
+			modelAttemptCount: 3,
+			unappliedSteers: [],
+			usage: { inputTokens: 470, outputTokens: 94, totalTokens: 564 },
+		});
+		expect(commit).toHaveBeenCalledExactlyOnceWith(
+			runDef.sessionId,
+			expect.objectContaining({
+				historyVersion: before.historyVersion,
+				coveredThroughMessageId: before.messages.at(-1)?.messageId,
+			}),
+		);
+		expect(model.requests.map(({ purpose }) => purpose)).toEqual(["agent", "summary", "agent"]);
+		expect(dispatch).toHaveBeenCalledTimes(1);
+		const after = await history.readSnapshot(runDef.sessionId);
+		expect(after.messages.filter(({ messageId }) => messageId === `steer:${receipt.steerId}`)).toHaveLength(1);
+		expect(after.messages).toContainEqual(expect.objectContaining({ role: "tool", toolCallId: "read-1" }));
+		await waitForRunEnd(events, result.runId);
+		expect(
+			events.filter(({ type }) => ["compaction_start", "compaction_end", "steer_applied", "turn_start"].includes(type)),
+		).toMatchObject([
+			{ type: "turn_start", payload: { turnIndex: 1 } },
+			{
+				type: "compaction_start",
+				payload: { historyVersion: before.historyVersion, estimatedInputTokens: expect.any(Number) },
+			},
+			{
+				type: "compaction_end",
+				payload: {
+					checkpointId: after.checkpoint?.checkpointId,
+					error: null,
+					usage: summaryUsage,
+					estimatedInputTokensAfter: expect.any(Number),
+				},
+			},
+			{ type: "steer_applied", payload: { steerId: receipt.steerId } },
+			{ type: "turn_start", payload: { turnIndex: 2 } },
+		]);
+	});
+
+	it.each(["复算超预算", "历史版本冲突", "摘要请求失败"] as const)(
+		"%s 时保留旧 checkpoint 和已产生的用量",
+		async (failure) => {
+			const { loop, runDef, model, history, events } = await setupCompaction(() => {
+				if (failure === "摘要请求失败") {
+					throw new ModelRequestError(
+						{ code: "output_truncated", message: "摘要截断", retryable: false, details: null },
+						summaryReply,
+					);
+				}
+				if (failure === "复算超预算") {
+					return {
+						...summaryReply,
+						message: { ...summaryReply.message, content: summaryText + "额外正文".repeat(1_000) },
+					};
+				}
+				return summaryReply;
+			});
+			await history.append({
+				schemaVersion: 1,
+				entryId: "old-entry",
+				sessionId: runDef.sessionId,
+				runId: null,
+				timestamp: startedAt,
+				type: "message_committed",
+				payload: { message: reply("old-answer", [], "已完成旧请求").message },
+			});
+			const oldCheckpoint = {
+				checkpointId: "old",
+				historyVersion: 1,
+				coveredThroughMessageId: "old-answer",
+				summary: "已完成旧请求。",
+				createdAt: startedAt,
+			};
+			await history.commitCheckpoint(runDef.sessionId, oldCheckpoint);
+			const save = history.commitCheckpoint.bind(history);
+			const commit = vi.spyOn(history, "commitCheckpoint");
+			if (failure === "历史版本冲突") {
+				commit.mockImplementationOnce(async (sessionId, checkpoint) => {
+					await history.append({
+						schemaVersion: 1,
+						entryId: "concurrent-entry",
+						sessionId,
+						runId: null,
+						timestamp: startedAt,
+						type: "message_committed",
+						payload: {
+							message: { role: "user", messageId: "concurrent", content: "外部新消息", createdAt: startedAt },
+						},
+					});
+					return await save(sessionId, checkpoint);
+				});
+			}
+			const result = await loop.run(runDef);
+			const stopReason = failure === "历史版本冲突" ? "persistence_error" : "context_error";
+			const errorCode = failure === "摘要请求失败" ? "output_truncated" : stopReason;
+			expect(result).toMatchObject({
+				stopReason,
+				error: { code: errorCode },
+				modelAttemptCount: 2,
+				usage: { totalTokens: 552 },
+			});
+			expect(model.requests.map(({ purpose }) => purpose)).toEqual(["agent", "summary"]);
+			expect(commit).toHaveBeenCalledTimes(failure === "历史版本冲突" ? 1 : 0);
+			expect((await history.readSnapshot(runDef.sessionId)).checkpoint).toEqual(oldCheckpoint);
+			await waitForRunEnd(events, result.runId);
+			expect(events.find(({ type }) => type === "compaction_end")).toMatchObject({
+				payload: { checkpointId: null, usage: summaryUsage, error: { code: errorCode } },
+			});
+		},
+	);
+
+	it.each(["cancelled", "max_duration"] as const)("摘要期间 %s 仍收集用量，且不会提交", async (stopReason) => {
+		const clock = new FakeClock();
+		const summaryStarted = deferred<AbortSignal>();
+		const releaseSummary = deferred<void>();
+		const { loop, runDef, model, history, events } = await setupCompaction(
+			async (_request, { signal }) => {
+				if (!signal) throw new Error("摘要没有收到取消信号");
+				summaryStarted.resolve(signal);
+				await releaseSummary.promise;
+				return summaryReply;
+			},
+			undefined,
+			clock,
+		);
+		const commit = vi.spyOn(history, "commitCheckpoint");
+		const run = loop.run(runDef);
+		const signal = await Promise.race([
+			summaryStarted.promise,
+			run.then((result) => {
+				throw new Error(result.error?.message ?? "没有调用摘要");
+			}),
+		]);
+		const runId = loop.getRunState(runDef.sessionId)?.runId ?? "";
+		const receipt = loop.steer(runDef.sessionId, runId, "摘要中追加");
+		if (stopReason === "cancelled") {
+			expect(loop.cancel(runDef.sessionId, runId)).toBe(true);
+			expect(signal.aborted).toBe(true);
+		} else {
+			clock.advance(1_000);
+			expect(signal.aborted).toBe(false);
+		}
+		releaseSummary.resolve();
+		const result = await run;
+		expect(result).toMatchObject({
+			stopReason,
+			modelAttemptCount: 2,
+			usage: { totalTokens: 552 },
+			unappliedSteers: [{ steerId: receipt.steerId }],
+		});
+		expect(commit).not.toHaveBeenCalled();
+		expect(model.requests.map(({ purpose }) => purpose)).toEqual(["agent", "summary"]);
+		await waitForRunEnd(events, result.runId);
+		expect(events.find(({ type }) => type === "compaction_end")).toMatchObject({
+			payload: {
+				checkpointId: null,
+				usage: summaryUsage,
+				error: { code: stopReason === "cancelled" ? "cancelled" : "timeout" },
+			},
+		});
+	});
+});
+
 describe("AgentLoop", () => {
+	it.each([true, false])("助手消息写入成功=%s 时才用实际请求记录 usage 基准", async (commitsReply) => {
+		const context = new DefaultContextManager({ contextWindow: 2_000, contextSafetyMarginTokens: 0 });
+		const recorded = vi.spyOn(context, "observe");
+		const response = {
+			...reply("a1", [], "完成"),
+			usage: { ...usage, cacheHitTokens: 0, cacheMissTokens: 10 },
+			usageIncomplete: false,
+		};
+		const { loop, model, history, runDef } = await setup([() => response], undefined, {
+			context,
+			modelOptions: { maxOutputTokens: 500 },
+		});
+		const append = history.append.bind(history);
+		const writing = deferred<void>();
+		const releaseWrite = deferred<void>();
+		vi.spyOn(history, "append").mockImplementation(async (entry) => {
+			if (entry.type === "message_committed" && entry.payload.message.messageId === "a1") {
+				writing.resolve();
+				await releaseWrite.promise;
+				if (!commitsReply) throw new Error("助手消息写入失败");
+			}
+			return await append(entry);
+		});
+
+		const run = loop.run(runDef);
+		await Promise.race([
+			writing.promise,
+			run.then((result) => {
+				throw new Error(result.error?.message ?? "助手消息未写入");
+			}),
+		]);
+		expect(recorded).not.toHaveBeenCalled();
+		releaseWrite.resolve();
+		expect(await run).toMatchObject({ stopReason: commitsReply ? "model_stop" : "persistence_error" });
+		if (commitsReply) {
+			expect(recorded).toHaveBeenCalledExactlyOnceWith(runDef.sessionId, null, model.requests[0], response);
+		} else {
+			expect(recorded).not.toHaveBeenCalled();
+		}
+	});
+
+	it("准备上下文与发送请求使用相同的模型设置和工具，摘要后保留工具结果和 steer", async () => {
+		const context = new DefaultContextManager({ contextWindow: 2_000, contextSafetyMarginTokens: 0 });
+		const observed = vi.spyOn(context, "prepare");
+		const modelOptions = {
+			model: "deepseek-v4-pro",
+			thinking: "enabled",
+			reasoningEffort: "max",
+			maxOutputTokens: 600,
+		} as const;
+		const answer = reply("tool-reply", [
+			call("read-1", "read", { path: "answer.ts" }),
+			call("read-2", "read", { path: "answer.ts" }),
+		]);
+		const enteringModel = deferred<void>();
+		const releaseModel = deferred<void>();
+		const { loop, runDef, model, history } = await setup(
+			[
+				async () => {
+					enteringModel.resolve();
+					await releaseModel.promise;
+					return { ...answer, message: { ...answer.message, reasoningContent: "  原始思考\r\n" } };
+				},
+				() => reply("final", [], "完成"),
+			],
+			undefined,
+			{ context, modelOptions },
+		);
+		const { sessionId } = runDef;
+		await history.append({
+			schemaVersion: 1,
+			entryId: "old-entry",
+			sessionId,
+			runId: null,
+			timestamp: startedAt,
+			type: "message_committed",
+			payload: { message: reply("old-answer", [], "已经归档的原文").message },
+		});
+		await history.commitCheckpoint(sessionId, {
+			checkpointId: "cp-1",
+			historyVersion: 1,
+			coveredThroughMessageId: "old-answer",
+			summary: "已经归档的摘要",
+			createdAt: startedAt,
+		});
+		const run = loop.run(runDef);
+		await Promise.race([
+			enteringModel.promise,
+			run.then((result) => {
+				throw new Error(`模型没有收到首轮请求：${result.error?.message}`);
+			}),
+		]);
+		const steerContent = "  再核对一次\r\n";
+		const runId = loop.getRunState(sessionId)?.runId ?? "";
+		const steer = loop.steer(sessionId, runId, steerContent);
+		releaseModel.resolve();
+		expect(steer.accepted).toBe(true);
+		expect(await run).toMatchObject({ stopReason: "model_stop", modelAttemptCount: 2 });
+		const second = model.requests[1];
+		if (!second) throw new Error("缺少第二次模型请求");
+		expect(observed.mock.calls[1]?.[1]).toEqual({ ...modelOptions, tools: second.tools });
+		expect(await observed.mock.results[1]?.value).toMatchObject({
+			inputBudgetTokens: 1_400,
+			messages: second.messages,
+		});
+		expect(second).toMatchObject(modelOptions);
+		expect(second.tools?.map(({ toolName }) => toolName)).toEqual(["read", "edit", "bash"]);
+		expect(second.messages).toMatchObject([
+			{ role: "system" },
+			{ role: "user", content: expect.stringContaining("已经归档的摘要") },
+			{ role: "user", content: runDef.prompt },
+			{ role: "assistant", messageId: "tool-reply", reasoningContent: "  原始思考\r\n" },
+			{ role: "tool", toolCallId: "read-1" },
+			{ role: "tool", toolCallId: "read-2" },
+			{ role: "user", messageId: `steer:${steer.steerId}`, content: steerContent },
+		]);
+		expect(buildDeepSeekRequest(second)).toMatchObject({ max_tokens: 600, reasoning_effort: "max" });
+		expect((await history.readSnapshot(sessionId)).messages[0]?.messageId).toBe("old-answer");
+	});
+
+	it.each([
+		[2, "config_error"],
+		[3, "context_error"],
+	] as const)("输入预算不足时保留 %i 窗口对应的 %s，且不发起模型请求", async (contextWindow, code) => {
+		const context = new DefaultContextManager({ contextWindow, contextSafetyMarginTokens: 0 });
+		const { loop, runDef, model } = await setup([], undefined, { context, modelOptions: { maxOutputTokens: 2 } });
+		expect(await loop.run(runDef)).toMatchObject({
+			stopReason: "context_error",
+			modelAttemptCount: 0,
+			error: { code },
+		});
+		expect(model.requests).toHaveLength(0);
+	});
+
 	it("用六轮完成读取、修改、失败检查、修复、成功检查和最终回答", async () => {
 		const { loop, runDef, model, history, prepare, systemPrompt, events, dispatch } = await setup([
 			() => reply("a1", [call("r1", "read", { path: "answer.ts" })]),
@@ -519,7 +922,7 @@ describe("AgentLoop", () => {
 	it("在上下文准备时取消会传递同一信号，并保留取消原因", async () => {
 		const entered = deferred<AbortSignal>();
 		const { loop, runDef, prepare, model } = await setup([]);
-		prepare.mockImplementationOnce(async (_snapshot, signal) => {
+		prepare.mockImplementationOnce(async (_snapshot, _request, signal) => {
 			entered.resolve(signal);
 			await new Promise<void>((resolve) => {
 				signal.addEventListener("abort", () => resolve(), { once: true });

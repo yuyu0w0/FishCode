@@ -48,6 +48,7 @@ export interface RunResult {
 	readonly finalMessageId: string | null;
 	readonly usage: TokenUsage;
 	readonly usageIncomplete: boolean;
+	/** 已尝试的主请求和摘要请求总数。 */
 	readonly modelAttemptCount: number;
 	readonly toolResults: readonly ToolResult[];
 	readonly unappliedSteers: readonly SteerMessage[];

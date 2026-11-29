@@ -24,7 +24,10 @@
 | M4-S 仅 steer 的输入队列 | 已实现并通过离线验收 | 2026-11-26 | 新增 10 项测试，联合离线回归 321 项通过 |
 | M4-E 统一事件和最终结果 | 已实现并通过离线验收 | 2026-11-26 | 新增 11 项测试，联合离线回归 332 项通过 |
 | M5-T TokenEstimator 子任务 | 已实现并通过离线验收 | 2026-11-28 | 混合估算与 usage 基准；新增 60 项测试，联合回归 392 项通过 |
-| M5-T 上下文组装/消息分组、M5-C/I、M6、集成验收、真实效果验收 | 未开始 | — | 估算器尚未接入 ContextManager 或 AgentLoop |
+| M5-T 上下文组装、预算和消息分组 | 已实现并通过离线验收 | 2026-11-29 | 新增 33 项测试，联合回归 425 项通过 |
+| M5-C 单次摘要生成 | 离线与真实冒烟通过 | 2026-11-29 | 17 项压缩器测试通过。用户实测 `deepseek-flash` 单次摘要消耗 850 token |
+| M5-I Loop 集成、取消和检查点提交 | 已实现并通过离线验收 | 2026-11-29 | 新增 10 项测试，联合回归 457 项通过 |
+| M6、集成验收、真实效果验收 | 待完成 | — | 会话持久化、CLI 和整链路验收 |
 
 ## F0：项目基础、配置与共享协议
 
@@ -383,10 +386,47 @@ usage 与压缩实验使用离线模拟，未调用 API：基准 2370，加上�
 - 验证命令：`node node_modules/vitest/dist/cli.js --run test/context/token-estimator.test.ts`；`node node_modules/vitest/dist/cli.js --run test/context test/agent test/model test/tool-runtime test/tools`；`npm run check`。
 - 未运行真实模型 API、构建或 Git 提交；本次结果不代表 M5-T 整体、压缩或 Loop 集成已经完成。
 
+## M5-T 上下文组装、预算和消息分组
+
+2026-11-29 在 `fishcode-m5` 新增 [消息分组](src/context/message-blocks.ts)和[上下文管理器](src/context/manager.ts)。AgentLoop 的启动校验也复用同一套工具配对规则。每轮 `prepare` 与 `generate` 共用模型、思考配置、输出上限和工具声明。
+
+- 工具结果按调用顺序紧接助手，整体组成一个块。已有 checkpoint 必须落在合法块尾。上下文按系统提示词、已有摘要、未覆盖历史的顺序组装，保留用户输入、steer、助手思考和工具参数原文。
+- `prepare` 用本次有效输出上限计算输入预算。系统提示词、摘要、历史和工具声明参与估算。内容超预算时用完整块选择压缩候选边界，并返回 `context_error`。配置非法时保留 `config_error`，两种失败均发生在模型调用前。实际生成摘要和提交 checkpoint 归 M5-C/I。
+- 已提供的主请求 usage 在前缀匹配时参与估算。已有新 checkpoint 则触发全量重估。通过 Loop 从响应记录 usage 的接线归 M5-I。
+
+Windows、Node `v24.14.0`、npm `11.11.0` 离线验收通过。新增 9 项消息分组、21 项 Manager 和 3 项 AgentLoop 测试。联合回归 `node node_modules/vitest/dist/cli.js --run test/context test/agent test/model test/tool-runtime test/tools` 共 18 个文件、425 项通过。`npm run check` 退出 0，Biome 和 TypeScript 均通过。模型调用由脚本模型和本地模拟传输验证。
+
+## M5-C 单次摘要生成
+
+2026-11-29 在 `fishcode-m5` 新增 [压缩器](src/context/compactor.ts)和[离线测试](test/context/compactor.test.ts)。`Compactor.summarize` 验证快照和覆盖边界，对旧摘要与未覆盖前缀进行整体预算检查。符合预算时只生成一次摘要并返回草稿和用量。请求失败、取消或摘要不合格时，保留可获得的用量与原快照。主请求复算和 checkpoint 提交归 M5-I。
+
+压缩器新增 17 项测试，上下文与模型联合离线回归 `node node_modules/vitest/dist/cli.js --run test/context test/model` 共 199 项通过，`npm run check` 通过。 [运行说明](README.md#手动验证-m5-c-摘要)
+
+据用户提供的真实冒烟输出，`deepseek-flash` 在快照版本 8 上执行一次摘要，覆盖至 `answer`。估算输入 500 token，预算 12288 token，服务端返回输入 511、输出 339、总计 850 token，缓存命中 0，usage 完整。该样本的输入估算低 11 token，约 2.2%。
+
+七个摘要段落完整。摘要保留“公开接口保持原样”的约束，以及合成历史中的 `npm run check`、退出码 1 和 `ERR_CHECKPOINT_MISSING`，并将修复和重新验证列为待办。本次只验证单次摘要草稿，Loop 接线与 checkpoint 提交仍归 M5-I。
+
+## M5-T/C 按完整块在 Run 内切分
+
+在单个尚未结束的 Run 中，大工具输出以前会被整条待响应工具链的保留规则挡住。Manager 现在把待响应用户输入和 steer 单独保留并计入预算，较早的完整工具块可进入摘要。Manager 与 Compactor 共用覆盖点校验，切点可以在一组工具结果之后。使用新 checkpoint 重建请求时，已覆盖的待响应用户原文只插入一次，近期工具块整体按原顺序保留。
+
+两项回归测试在旧实现上均失败，修复后通过。联合离线回归共 20 个文件、447 项通过，`npm run check` 通过。
+
+## M5-I Loop 集成、取消和检查点提交
+
+同一个 Run 的下一次主请求超预算且有合法切点时，AgentLoop 使用固定快照生成摘要，独立复算主请求预算，再按历史版本提交 checkpoint。提交后重新读取历史并应用摘要期间入队的 steer。取消、超时、摘要失败、复算超预算或版本冲突都经过对应的停止路径。
+
+会话的主请求 usage 只在完整助手消息写入后记录，摘要预览与其他会话的估算不影响这个基准。摘要的实际调用进入 `modelAttemptCount` 和 Run 用量，且不占主模型 `maxTurns`。成对的压缩事件记录覆盖结果、前后估算和实际用量。
+
+新增 1 项 Manager 和 9 项 AgentLoop 测试，覆盖主请求与摘要请求的顺序、提交前预算检查、版本冲突、失败用量、取消、时长上限及 steer 恰好应用一次。联合离线回归 20 个文件、457 项通过，`npm run check` 通过。验证使用内存 `HistoryStore` 和脚本模型。真实 API 的单次摘要验收见 M5-C。
+
 ## 计划修订记录
 
 | 日期 | 修订内容 |
 |---|---|
+| 2026-11-29 | M5-T/C 允许当前 Run 未最终回答时压缩其较早的完整工具块。待响应用户输入与 steer 单独保留原文并参与预算。 |
+| 2026-11-29 | M5-C 改为单次摘要。完整材料超预算时直接返回错误。新增独立的 DeepSeek 冒烟入口，默认测试使用脚本模型或本地模拟传输。 |
+| 2026-11-29 | M5-T 将主请求参数传入 `prepare`，复用历史配对规则，并通过超预算错误返回待压缩边界。M5-C/I 接续摘要生成、usage 观察与 checkpoint 提交。 |
 | 2026-11-28 | M5-T 固定采用 Han 0.6 / 其他码点 0.3 的混合估算与有效单次主请求 usage 基准，移除可替换 tokenizer 方向；明确文本/消息/schema 计数、前缀失效与摘要隔离。新增离线实验夹具和误差证据，仅完成估算器子任务；M5-I 补充实际请求快照、observe 与 checkpoint 失效的接线要求。 |
 | 2026-11-25 | M4-P 改为由 buildSystemPrompt 返回字符串，再由 AgentLoop 包装 SystemMessage。补充工具名校验与固定顺序、平台和 Shell 字面量类型及优先级段。按工具条目格式验收工具清单。 |
 | 2026-11-02 | ToolDefinition 新增可选 readOnly；第 5.3 节补充工具异常、返回值矛盾和未校验参数三行；M2-A 补充根 Schema 与返回值校验；M3-R、M3-W 要求 read 声明 readOnly: true |
