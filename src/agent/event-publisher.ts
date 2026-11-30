@@ -55,6 +55,10 @@ export class EventPublisher {
 		this.enqueue({ type: "run_end", payload: { result } });
 	}
 
+	drain(): Promise<void> {
+		return this.delivery;
+	}
+
 	private enqueue(body: EventInput): void {
 		const { sessionId, runId, clock } = this.options;
 		// 同步复制负载并分配序号，观察者拿到的快照与运行状态分离。

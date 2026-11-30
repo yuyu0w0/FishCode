@@ -1,12 +1,14 @@
 import type { AppError } from "./errors.ts";
 import type { ModelFinishReason, TokenUsage } from "./messages.ts";
 import type { RunLimits, RunResult, SteerMessage } from "./runs.ts";
+import type { SessionRecovery } from "./sessions.ts";
 import type { ToolResult } from "./tools.ts";
 
 export type RequestPurpose = "agent" | "summary";
 export type ModelDeltaChannel = "content" | "reasoningContent" | "argumentsJson";
 
 interface EventPayloads {
+	session_recovery: SessionRecovery;
 	run_start: { readonly limits: RunLimits };
 	run_end: { readonly result: RunResult };
 	turn_start: { readonly turnIndex: number };

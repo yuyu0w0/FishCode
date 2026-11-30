@@ -21,6 +21,8 @@ export interface ExecuteBatchOptions {
 	readonly maxConcurrency?: number;
 	readonly hooks?: ToolCallHooks;
 	readonly onEvent?: (event: ToolBatchEvent) => void | Promise<void>;
+	/** 串行时逐项等待提交；并行时在整批结束后按调用顺序提交。 */
+	readonly onResults?: (results: readonly ToolResult[]) => Promise<void>;
 	readonly onUpdate?: (event: ToolProgressEvent) => void | Promise<void>;
 	/** 在批次停止派发时同步通知调用方，已启动任务仍会继续清理。 */
 	readonly onStop?: (error: AppError, sideEffectUnknown: boolean) => void;
@@ -77,6 +79,7 @@ export async function executeBatch(
 	const maxConcurrency = options.maxConcurrency === undefined ? TOOLS_DEFAULTS.maxConcurrency : options.maxConcurrency;
 	const hooks = { ...options.hooks };
 	const onEvent = options.onEvent;
+	const onResults = options.onResults;
 	const onUpdate = options.onUpdate;
 	const onStop = options.onStop;
 	function notifyStop(error: AppError, sideEffectUnknown: boolean): void {
@@ -86,9 +89,24 @@ export async function executeBatch(
 			// 停止通知失败时仍保留原错误，并等待已启动任务清理。
 		}
 	}
-	function rejectBatch(error: AppError): BatchExecutionResult {
+	async function rejectBatch(error: AppError): Promise<BatchExecutionResult> {
 		notifyStop(error, false);
-		return { outcomes: input.map((call) => notStartedResult(call, error)), error };
+		const outcomes = input.map((call) => notStartedResult(call, error));
+		await commitResults(outcomes);
+		return { outcomes, error };
+	}
+	const state: { error: AppError | null } = { error: null };
+	let commitFailed = false;
+	async function commitResults(results: readonly ToolResult[]): Promise<void> {
+		if (!onResults || commitFailed || results.length === 0) return;
+		try {
+			await onResults(structuredClone(results));
+		} catch (cause) {
+			commitFailed = true;
+			const error = infrastructureError(cause, "onResults");
+			if (state.error) notifyStop(error, false);
+			else stop(error);
+		}
 	}
 	if (mode !== "sequential" && mode !== "parallel") {
 		return rejectBatch({
@@ -120,7 +138,6 @@ export async function executeBatch(
 	}
 	if (input.length === 0) return { outcomes: [], error: null };
 
-	const state: { error: AppError | null } = { error: null };
 	const outcomes: ToolResult[] = new Array<ToolResult>(input.length);
 	const parentSignal = context.signal;
 	// 工具和钩子只接收调用方的取消信号：批次内部停止只停止派发，不中止已启动的调用，
@@ -153,15 +170,16 @@ export async function executeBatch(
 			await hooks.afterToolCall?.(result, toolContext);
 		},
 	};
+	let sequential = false;
 	async function finish(index: number, result: ToolResult): Promise<void> {
 		// 先保留实际结果，观察者异常或修改不能抹去执行事实。
 		outcomes[index] = result;
-		if (!onEvent) return;
 		try {
-			await onEvent({ type: "tool_end", payload: { result: structuredClone(result) } });
+			await onEvent?.({ type: "tool_end", payload: { result: structuredClone(result) } });
 		} catch (cause) {
 			stop(infrastructureError(cause, "onEvent"));
 		}
+		if (sequential) await commitResults([result]);
 	}
 	parentSignal.addEventListener("abort", onAbort, { once: true });
 	if (parentSignal.aborted) onAbort();
@@ -169,15 +187,17 @@ export async function executeBatch(
 		let preparations: readonly ToolPreparation[] = [];
 		let concurrency = 1;
 		try {
-			const sequential =
+			sequential =
 				mode === "sequential" || input.some((call) => registry.get(call.toolName)?.executionMode === "sequential");
 			concurrency = sequential ? 1 : Math.min(maxConcurrency, input.length);
 			preparations = input.map((call) => prepareToolCall(registry, call));
 		} catch (cause) {
 			stop(infrastructureError(cause, "prepare"));
 		}
-		for (const [index, prepared] of preparations.entries()) {
-			if (!prepared.ok) await finish(index, prepared.result);
+		if (!sequential) {
+			for (const [index, prepared] of preparations.entries()) {
+				if (!prepared.ok) await finish(index, prepared.result);
+			}
 		}
 		let nextIndex = 0;
 		async function worker(): Promise<void> {
@@ -185,7 +205,11 @@ export async function executeBatch(
 				// 下标分配没有 await，多个工作者不会领取同一调用。
 				const index = nextIndex++;
 				const prepared = preparations[index];
-				if (!prepared?.ok) continue;
+				if (!prepared) continue;
+				if (!prepared.ok) {
+					if (sequential) await finish(index, prepared.result);
+					continue;
+				}
 				let result: ToolResult;
 				try {
 					const callContext: ToolExecutionContext = onUpdate
@@ -222,8 +246,10 @@ export async function executeBatch(
 		for (const [index, call] of input.entries()) {
 			if (outcomes[index] !== undefined) continue;
 			const error = state.error ?? infrastructureError(new Error("调用未获得终态"), "dispatch");
-			await finish(index, notStartedResult(call, error));
+			const prepared = preparations[index];
+			await finish(index, prepared && !prepared.ok ? prepared.result : notStartedResult(call, error));
 		}
+		if (!sequential) await commitResults(outcomes);
 		return { outcomes, error: state.error };
 	} finally {
 		parentSignal.removeEventListener("abort", onAbort);

@@ -1,0 +1,70 @@
+import type { AgentEvent } from "../shared/events.ts";
+import type { RunResult } from "../shared/runs.ts";
+import type { SessionRecovery } from "../shared/sessions.ts";
+
+function terminalText(text: string): string {
+	return text.replace(/\p{Cc}/gu, (character) => (character === "\n" || character === "\t" ? character : ""));
+}
+
+export class CliRenderer {
+	private readonly write: (text: string) => void;
+	private streaming = false;
+	private lastResult: string | null = null;
+
+	constructor(write: (text: string) => void) {
+		this.write = write;
+	}
+
+	line(text: string) {
+		this.write(`${this.streaming ? "\n" : ""}${terminalText(text)}\n`);
+		this.streaming = false;
+	}
+
+	recovery(report: SessionRecovery) {
+		for (const hint of report.hints) this.line(hint);
+		if (report.backupPath) this.line(`会话日志备份 ${report.backupPath}`);
+		if (report.interruptedRunIds.length) this.line(`中断的任务 ${report.interruptedRunIds.join("、")}`);
+		if (report.unappliedSteers.length) this.line(`待续接的补充 ${report.unappliedSteers.length} 条`);
+	}
+
+	finish(result: RunResult) {
+		if (this.lastResult === result.runId) return;
+		this.lastResult = result.runId;
+		this.line(`任务结束 ${result.stopReason}${result.error ? `，${result.error.message}` : ""}`);
+		if (result.unappliedSteers.length) this.line(`本轮保留 ${result.unappliedSteers.length} 条未应用补充`);
+	}
+
+	async publish(event: AgentEvent): Promise<void> {
+		switch (event.type) {
+			case "model_delta":
+				if (event.payload.channel === "content") {
+					this.write(terminalText(event.payload.text));
+					this.streaming = true;
+				}
+				break;
+			case "tool_start":
+				this.line(`工具开始 ${event.payload.toolName} (${event.payload.toolCallId})`);
+				break;
+			case "tool_end": {
+				const { toolName, toolCallId, status, sideEffectStatus } = event.payload.result;
+				this.line(`工具结束 ${toolName} (${toolCallId}) ${status}，副作用 ${sideEffectStatus}`);
+				break;
+			}
+			case "steer_queued":
+				this.line(`补充待应用 ${event.payload.steer.steerId}`);
+				break;
+			case "steer_applied":
+				this.line(`补充已应用 ${event.payload.steerId}`);
+				break;
+			case "compaction_start":
+				this.line("正在压缩上下文");
+				break;
+			case "compaction_end":
+				this.line(event.payload.error ? `压缩结束，${event.payload.error.message}` : "上下文压缩完成");
+				break;
+			case "run_end":
+				this.finish(event.payload.result);
+				break;
+		}
+	}
+}

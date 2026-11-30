@@ -4,6 +4,9 @@
 	"private": true,
 	"description": "A single-agent coding CLI with explicit shared protocols",
 	"type": "module",
+	"bin": {
+		"FishCode": "src/cli/main.ts"
+	},
 	"engines": {
 		"node": ">=22.19.0"
 	},

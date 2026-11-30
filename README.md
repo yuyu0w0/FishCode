@@ -2,15 +2,15 @@
 
 FishCode 是使用 TypeScript 和 Node.js 自主实现的单 Agent 编码 CLI。完整规格和任务见 [Plan.md](Plan.md)。
 
-当前完成 F0、模块一及模块二：工程配置、共享协议、配置入口、DeepSeek 流式客户端、Map 工具注册表、单次调用管线及有并发上限的批量调度。模块一支持 Flash/Pro、思考开关与 low/high/max、按思考模式取官方默认值的输出上限、增量事件、取消、首字超时与流空闲超时、按 Plan.md 第 5.3 节分类的错误和用量统计，关闭自动重试。各阶段完成情况与验收记录见 [Progress.md](Progress.md)。配置读取与校验、四工具、AgentLoop、上下文压缩、会话存储和 CLI 尚未实现。
+通过 `FishCode` 可以启动 DeepSeek 编码任务，在运行中补充要求，或打开历史会话接着做。各阶段完成情况与验收记录见 [Progress.md](Progress.md)。
 
 ## 环境
 
 - Node.js >=22.19.0，使用原生 TypeScript 类型擦除，无需构建产物。
 - npm；直接依赖固定精确版本，提交时应包含 `package-lock.json`。
-- 后续 Bash 工具需要 Linux/WSL 的 Bash，或 Windows 上显式配置的 Git Bash。F0 检查无需 Bash，不自动安装或切换 shell。
+- Bash 工具使用 Linux、WSL 或 macOS 的 Bash，或 Windows 上的 Git Bash。可通过 `FISHCODE_BASH_PATH` 指定可执行文件。
 
-当前验收环境为 Windows、Node v24.14.0、npm 11.11.0；未在 Node 22 或其他操作系统执行验收。
+M6-C 的离线验收环境为 Windows、Node v24.14.0、npm 11.11.0 和 Git Bash。Node 22 与原生 POSIX 环境仍待实测。会话支持进程间先后打开，同一会话的并发写入限于一个 FishCode 进程。
 
 ## 安装与检查
 
@@ -21,6 +21,7 @@ Set-Location E:\Code\FishCode
 npm ci --ignore-scripts
 npm ls --depth=0
 npm run check
+npm install --global --offline --ignore-scripts (Get-Location).Path
 ```
 
 Bash / WSL（替换为本机项目路径）：
@@ -30,58 +31,52 @@ cd /mnt/e/Code/FishCode
 npm ci --ignore-scripts
 npm ls --depth=0
 npm run check
+npm install --global --offline --ignore-scripts "$PWD"
 ```
 
 首次建立依赖或明确更新依赖时使用 `npm install --ignore-scripts`。若本机 npm 被设置为离线模式，联网安装时显式加 `--offline=false`。不运行依赖生命周期脚本。
 
-`npm run check` 执行 Biome 和 `tsc --noEmit`。源码、未来的测试和 Vitest 配置都纳入类型检查。Vitest 仅配置本地模块/集成测试范围，排除 `.live.test.ts` 和 `.e2e.test.ts`；后续测试必须显式选择文件，不接入真实模型。
+`npm run check` 执行 Biome 和 `tsc --noEmit`。源码、离线测试和 Vitest 配置均纳入类型检查。
 
-F0 没有行为测试文件；模块一的离线测试通过实际 SDK 与注入的本地 fetch/流响应验证，不使用真实 Key，也不访问收费 API。执行：
+配置、会话和 CLI 离线验证使用临时目录、脚本模型和本机 SSE 服务。
 
 ```powershell
-node node_modules/vitest/dist/cli.js --run test/model/adapter.test.ts test/model/deepseek-client.test.ts test/tool-runtime
+node node_modules/vitest/dist/cli.js --run test/config test/session test/cli
 npm run check
 ```
 
 不使用 `npm test` 或 `npm run build`。`.gitattributes` 将 TypeScript/JSON 工作区换行固定为 LF，避免 Windows 检出后的 CRLF 导致格式检查失败。
 
-## 配置入口与后续配置设计
+## 启动与交互
 
-`src/config/load-config.ts` 仅导出 `loadConfig(env, configPath?)`，返回类型为 `Promise<ResolvedConfig>`。导入不读取环境变量或文件、不创建目录，也不发起网络请求。当前任何调用都拒绝，错误字段如下：
+链接完成后，PowerShell 可用 `Get-Command FishCode` 检查入口，Bash 可用 `command -v FishCode`。若找不到命令，把全局 npm 前缀加入 Windows 的 `PATH`，或把该前缀的 `bin` 目录加入原生 POSIX 的 `PATH`。用 `npm prefix -g` 查看前缀。
 
-| 字段 | 当前值 |
-|---|---|
-| code | config_not_implemented |
-| message | 配置读取与校验尚未实现 |
-| retryable | false |
-| details | null |
+~~~powershell
+FishCode --workspace 'E:\Code\my-project'
+FishCode --workspace 'E:\Code\my-project' --session '<会话ID>' --prompt '检查测试状态'
+~~~
 
-此入口不会返回默认配置冒充加载成功。默认常量位于 `src/config/defaults.ts`，分为 `MODEL_DEFAULTS`、`TOOLS_DEFAULTS`、`RUN_DEFAULTS`、`CONTEXT_DEFAULTS`；状态目录名称为 `.fishcode`。模块一默认模型为 deepseek-flash、thinking=enabled、reasoningEffort=high、maxRetries=0；maxOutputTokens 默认为 null，即按官方默认值随模式取值（关闭思考 8192，low/high 65536，max 131072），显式值范围 1—393216；firstChunkTimeoutMs=120000、streamIdleTimeoutMs=60000，不设整个流的总时长超时；API Key 和上下文窗口没有默认值。退避字段暂不使用。
+~~~bash
+FishCode --workspace /path/to/my-project
+FishCode --workspace /path/to/my-project --session '<会话ID>' --prompt '检查测试状态'
+~~~
 
-后续配置按以下四组组织；目前只定义类型和常量：
+省略 `--workspace` 使用当前目录，省略 `--session` 创建新会话并显示 ID，省略 `--prompt` 进入交互。任务运行时输入普通文本可补充要求，停止或收尾时输入先留作当前终端的草稿，可在空闲后重发。
 
-| 分组 | 字段 |
-|---|---|
-| model | apiKey、baseURL、model、contextWindow、maxOutputTokens、firstChunkTimeoutMs、streamIdleTimeoutMs、maxRetries、retryBaseDelayMs、retryMaxDelayMs、retryJitterMaxMs、thinking、reasoningEffort |
-| tools | maxConcurrency、readDefaultLines、readMaxOutputBytes、bashDefaultTimeoutMs、bashMaxTimeoutMs、bashPath |
-| run | maxTurns、maxToolCalls、maxDurationMs |
-| context | contextSafetyMarginTokens、keepRecentTokens、summaryMaxOutputTokens、maxSummaryCallsPerPrepare |
+- `/cancel` 结束本次任务，等工具收尾和会话保存后回到输入界面。已经发生的文件改动保留。
+- `/resume` 选择当前工作区的历史会话，恢复后等待输入。
+- `/continue` 续接当前会话里最近的待续接任务，核查结果未知的文件操作，再应用原任务留下的补充。
+- `/exit` 退出程序。若任务正在运行，先取消并等清理、保存和最终状态输出。
 
-规划中的配置文件为 `<FISHCODE_HOME>/settings.json`，环境变量优先于文件，文件优先于默认值。`model.apiKey` 只属于内存配置，禁止写入 settings.json、会话和日志。文件读取、优先级合并、版本、凭证和预算校验留待后续配置任务实现。
+运行时按 `Ctrl+C` 取消当前任务，空闲时按下则退出。单条任务的退出码为 `0` 正常结束、`1` 运行失败、`2` 配置或参数错误、`3` 触发运行限制、`130` 用户取消。`0` 表示 AgentLoop 正常结束。
 
-[.env.example](.env.example) 包含七个规划变量，与配置字段对应如下。除可选的 DEEPSEEK_MAX_OUTPUT_TOKENS 外，所有占位值都必须替换；本阶段不会自动读取 `.env` 或应用环境变量。
+## 配置
 
-| 环境变量 | 规划用途 |
-|---|---|
-| DEEPSEEK_API_KEY | model.apiKey，只允许环境变量或启动时显式加载的 .env |
-| DEEPSEEK_BASE_URL | model.baseURL |
-| DEEPSEEK_MODEL | model.model，核对当前模型名称 |
-| DEEPSEEK_CONTEXT_WINDOW | model.contextWindow，核对模型实际窗口 |
-| DEEPSEEK_MAX_OUTPUT_TOKENS | model.maxOutputTokens；不设置时按思考模式使用官方默认值 |
-| FISHCODE_HOME | 状态目录与 settings.json 位置；未指定时规划为用户目录下的 .fishcode |
-| FISHCODE_BASH_PATH | tools.bashPath，Windows 显式指定 Git Bash 可执行文件 |
+FishCode 启动时读取 `FISHCODE_HOME` 下的 `settings.json` 和 `.env`，状态根默认为用户目录下的 `.fishcode`。进程环境变量优先，其次是 `.env`、`settings.json` 和默认值。若要更改状态根，请在启动前设置环境变量 `FISHCODE_HOME`。配置文件支持 `model`、`tools`、`run`、`context` 四组，可声明 `schemaVersion: 1`。
 
-后续 CLI 完成且配置行为实现后，可在 PowerShell 设置 `$env:FISHCODE_BASH_PATH = 'C:\Program Files\Git\bin\bash.exe'`，在 Bash 设置 `export FISHCODE_BASH_PATH=/usr/bin/bash`，再按启动说明运行。示例路径需按本机安装位置调整。
+至少提供 `DEEPSEEK_API_KEY` 和经核对的上下文窗口。窗口可填写 `DEEPSEEK_CONTEXT_WINDOW` 或 `settings.json` 的 `model.contextWindow`。API Key 通过环境变量或状态目录里的 `.env` 提供，可参考 [.env.example](.env.example)。
+
+默认使用 `deepseek-flash`，开启思考且强度为 `high`。可用 `DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL`、`DEEPSEEK_THINKING`、`DEEPSEEK_REASONING_EFFORT` 和 `DEEPSEEK_MAX_OUTPUT_TOKENS` 覆盖。工具所用 Bash 路径可在 PowerShell 配置 `$env:FISHCODE_BASH_PATH = 'C:\Program Files\Git\bin\bash.exe'`，在 Bash 配置 `export FISHCODE_BASH_PATH=/usr/bin/bash`。
 
 ## 工具注册与调用
 
@@ -106,9 +101,9 @@ npm run check
 - 工具结果分别记录执行状态和副作用状态；未知用量使用 null，不填零。
 - 保留助手消息的 `reasoningContent`，后续由适配器转换为 DeepSeek 的 `reasoning_content`。
 - 单次 Run 的结束原因、模型停止原因与命令验证结果分别记录；正常停止不等于任务验证成功。
-- 时钟、事件接收、上下文准备和历史/会话存储仅有接口声明；Run 总时长只在检查点判断。
+- Run 总时长在检查点判断。
 
-`ScriptedModel`、`FakeTransport`、`FakeClock`、`InMemoryHistory` 和配置行为测试均未创建，后续归属见 Plan.md 第 5.5 节。模型接口位于 `src/model/types.ts`，消息适配位于 `deepseek-adapter.ts`，流式累积和请求控制位于 `deepseek-client.ts`。
+离线测试通过 `ScriptedModel`、`FakeClock`、`InMemoryHistory` 或本地传输验证。模型接口位于 `src/model/types.ts`，消息适配位于 `deepseek-adapter.ts`，流式累积和请求控制位于 `deepseek-client.ts`。
 
 ## 依赖与 SDK 核对记录
 

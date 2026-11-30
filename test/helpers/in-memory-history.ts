@@ -20,9 +20,15 @@ export class InMemoryHistory implements HistoryStore {
 	}
 
 	async append(entry: SessionEntry): Promise<number> {
-		const entries = this.entries.get(entry.sessionId) ?? [];
-		entries.push(structuredClone(entry));
-		this.entries.set(entry.sessionId, entries);
+		return this.appendBatch([entry]);
+	}
+
+	async appendBatch(batch: readonly SessionEntry[]): Promise<number> {
+		const sessionId = batch[0]?.sessionId;
+		if (!sessionId || batch.some((entry) => entry.sessionId !== sessionId)) throw new Error("批次必须属于同一会话");
+		const entries = this.entries.get(sessionId) ?? [];
+		entries.push(...structuredClone(batch));
+		this.entries.set(sessionId, entries);
 		return entries.length;
 	}
 

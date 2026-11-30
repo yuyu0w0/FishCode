@@ -13,8 +13,12 @@ export interface SessionMetadata {
 
 interface SessionEntryPayloads {
 	session_metadata: { readonly metadata: SessionMetadata };
-	message_committed: { readonly message: Message };
-	run_start: { readonly limits: RunLimits };
+	message_committed: {
+		readonly message: Message;
+		/** 工具的执行证据随消息保存在同一行；模型只接收 message。 */
+		readonly execution?: Omit<ToolResult, "toolCallId" | "content" | "finishedAt">;
+	};
+	run_start: { readonly limits: RunLimits; readonly continuedFromRunId?: string };
 	run_end: { readonly result: RunResult };
 	steer_queued: { readonly steer: SteerMessage };
 	steer_applied: { readonly steerId: string; readonly messageId: string };
@@ -37,11 +41,22 @@ export type SessionEntry = {
 }[keyof SessionEntryPayloads];
 
 export interface HistoryStore {
+	/** 仅在打开中断会话或启动新 Run 前调用，实时读取不补写结果。 */
+	recover?(sessionId: string): Promise<SessionRecovery>;
 	readSnapshot(sessionId: string): Promise<HistorySnapshot>;
 	/** Resolves only after the entry has been committed. Returns the new version. */
 	append(entry: SessionEntry): Promise<number>;
+	/** 同一会话的非空批次按传入顺序追加，共用一次磁盘刷新。 */
+	appendBatch(entries: readonly SessionEntry[]): Promise<number>;
 	/** Must reject a stale historyVersion before replacing the current checkpoint. */
 	commitCheckpoint(sessionId: string, checkpoint: ContextCheckpoint): Promise<void>;
+}
+
+export interface SessionRecovery {
+	readonly backupPath: string | null;
+	readonly hints: readonly string[];
+	readonly interruptedRunIds: readonly string[];
+	readonly unappliedSteers: readonly (SteerMessage & { readonly runId: string })[];
 }
 
 export interface SessionStore {

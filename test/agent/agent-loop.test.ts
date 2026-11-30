@@ -740,12 +740,18 @@ describe("AgentLoop", () => {
 			],
 			registry,
 		);
+		const batches = vi.spyOn(history, "appendBatch");
 		dispatch.mockImplementation((registry, calls, context, options) =>
 			executeBatch(registry, calls, context, {
 				...options,
 				async onEvent(event) {
 					try {
 						await options?.onEvent?.(event);
+						expect(
+							history
+								.readEntries(runDef.sessionId)
+								.some((entry) => entry.type === "message_committed" && entry.payload.message.role === "tool"),
+						).toBe(false);
 					} finally {
 						if (event.payload.result.toolCallId === "r2") firstMayFinish.resolve();
 					}
@@ -763,12 +769,29 @@ describe("AgentLoop", () => {
 		expect(
 			history
 				.readEntries(runDef.sessionId)
-				.flatMap((entry) => (entry.type === "tool_end" ? [entry.payload.result.toolCallId] : [])),
+				.flatMap((entry) =>
+					entry.type === "message_committed" && entry.payload.message.role === "tool"
+						? [entry.payload.message.toolCallId]
+						: [],
+				),
 		).toEqual(["r1", "r2"]);
 		expect(model.requests[1]?.messages.slice(-2)).toMatchObject([
 			{ role: "tool", toolCallId: "r1", content: "a" },
 			{ role: "tool", toolCallId: "r2", content: "b" },
 		]);
+		const resultBatches = batches.mock.calls
+			.map(([entries]) =>
+				entries.flatMap((entry) =>
+					entry.type === "message_committed" && entry.payload.message.role === "tool"
+						? [entry.payload.message.toolCallId]
+						: [],
+				),
+			)
+			.filter((ids) => ids.length > 0);
+		expect(resultBatches).toEqual([["r1", "r2"]]);
+		expect(
+			history.readEntries(runDef.sessionId).some((entry) => entry.type === "tool_intent" || entry.type === "tool_end"),
+		).toBe(false);
 	});
 
 	it("拒绝同会话的重叠运行，结束后可以重新启动", async () => {
@@ -842,7 +865,9 @@ describe("AgentLoop", () => {
 	});
 
 	it("工具结果写入失败后不向模型发送未配对的历史", async () => {
-		const { loop, runDef, history, model, dispatch } = await setup([() => reply("a1", [edit("e1", 1, 2)])]);
+		const { loop, runDef, history, model, dispatch } = await setup([
+			() => reply("a1", [edit("e1", 1, 2), edit("e2", 2, 3)]),
+		]);
 		const append = history.append.bind(history);
 		vi.spyOn(history, "append").mockImplementation(async (entry) => {
 			if (entry.type === "message_committed" && entry.payload.message.role === "tool") throw new Error("写入失败");
@@ -852,14 +877,39 @@ describe("AgentLoop", () => {
 		const first = await loop.run(runDef);
 		expect(first).toMatchObject({
 			stopReason: "persistence_error",
-			toolResults: [{ toolCallId: "e1", status: "success" }],
+			toolResults: [
+				{ toolCallId: "e1", status: "success" },
+				{ toolCallId: "e2", status: "not_started" },
+			],
 		});
+		expect(await readFile(target, "utf8")).toBe("export const answer = 2;\n");
 		const assistant = (await history.readSnapshot(runDef.sessionId)).messages.at(-1) as AssistantMessage;
 		expect(assistant.toolCalls[0]?.toolCallId).toBe("e1");
 		const second = await loop.run({ ...runDef, prompt: "继续" });
 		expect(second).toMatchObject({ stopReason: "persistence_error", modelAttemptCount: 0 });
 		expect(model.requests).toHaveLength(1);
 		expect(dispatch).toHaveBeenCalledTimes(1);
+	});
+
+	it("串行批次在第一项结果提交后才启动第二项，包括夹在中间的无效调用", async () => {
+		const { loop, runDef, history } = await setup([
+			() => reply("a1", [edit("e1", 1, 2), call("bad", "edit", {}), edit("e2", 2, 3)]),
+			() => reply("a2", [], "完成"),
+		]);
+		const append = history.append.bind(history);
+		const checkpoints: string[][] = [];
+		vi.spyOn(history, "append").mockImplementation(async (entry) => {
+			if (entry.type === "message_committed" && entry.payload.message.role === "tool") {
+				checkpoints.push([entry.payload.message.toolCallId, await readFile(target, "utf8")]);
+			}
+			return append(entry);
+		});
+		expect((await loop.run(runDef)).stopReason).toBe("model_stop");
+		expect(checkpoints).toEqual([
+			["e1", "export const answer = 2;\n"],
+			["bad", "export const answer = 2;\n"],
+			["e2", "export const answer = 3;\n"],
+		]);
 	});
 
 	it("模型请求跨过总时长时保持运行，返回后跳过整批工具并保留配对结果", async () => {
@@ -1413,8 +1463,11 @@ describe("AgentLoop", () => {
 		);
 		expect(history.readEntries(runDef.sessionId)).toContainEqual(
 			expect.objectContaining({
-				type: "tool_end",
-				payload: { result: expect.objectContaining({ toolCallId: "b1", details: { exitCode: 1 } }) },
+				type: "message_committed",
+				payload: {
+					message: expect.objectContaining({ role: "tool", toolCallId: "b1" }),
+					execution: expect.objectContaining({ details: { exitCode: 1 } }),
+				},
 			}),
 		);
 		expect(model.requests[1]?.messages.at(-1)).toMatchObject({ role: "tool", toolCallId: "b1" });

@@ -33,6 +33,8 @@ export interface AgentLoopDependencies {
 	readonly history: HistoryStore;
 	readonly events: EventSink;
 	readonly onEventObserverError?: (failure: EventObserverFailure) => void | Promise<void>;
+	readonly waitForEvents?: boolean;
+	readonly maxToolConcurrency?: number;
 	readonly clock: Clock;
 	readonly limits?: RunLimits;
 	readonly systemPrompt: string;
@@ -47,6 +49,11 @@ export interface AgentRunInput {
 	readonly sessionId: string;
 	readonly workspaceRoot: string;
 	readonly prompt: string;
+	readonly continuation?: {
+		readonly fromRunId: string;
+		readonly steers: readonly SteerMessage[];
+		readonly verify: (signal: AbortSignal, runId: string) => Promise<string>;
+	};
 }
 
 type EventBody<Entry extends { type: string; payload: unknown }> = Entry extends unknown
@@ -212,7 +219,7 @@ export class AgentLoop {
 	}
 
 	private async runActive(
-		{ sessionId, workspaceRoot, prompt }: AgentRunInput,
+		{ sessionId, workspaceRoot, prompt, continuation }: AgentRunInput,
 		{ control, steerInbox }: ActiveRun,
 	): Promise<RunResult> {
 		const {
@@ -225,6 +232,8 @@ export class AgentLoop {
 			history,
 			events,
 			onEventObserverError,
+			waitForEvents,
+			maxToolConcurrency,
 			clock,
 			systemPrompt,
 		} = this.dependencies;
@@ -269,19 +278,36 @@ export class AgentLoop {
 			usageIncomplete ||= incomplete;
 		}
 
-		async function append(entry: EventBody<SessionEntry>): Promise<void> {
+		async function append(body: EventBody<SessionEntry> | EventBody<SessionEntry>[]): Promise<void> {
 			try {
-				await history.append({
-					...entry,
-					schemaVersion: 1,
-					entryId: randomUUID(),
-					sessionId,
-					runId,
-					timestamp: clock.nowIso(),
-				});
+				const entries = (Array.isArray(body) ? body : [body]).map(
+					(entry): SessionEntry => ({
+						...entry,
+						schemaVersion: 1,
+						entryId: randomUUID(),
+						sessionId,
+						runId,
+						timestamp: clock.nowIso(),
+					}),
+				);
+				const [first] = entries;
+				if (first && entries.length === 1) await history.append(first);
+				else if (first) await history.appendBatch(entries);
 			} catch (cause) {
 				throw operationFailure("persistence_error", cause);
 			}
+		}
+
+		function saveToolResults(results: readonly ToolResult[]): Promise<void> {
+			return append(
+				results.map(({ toolCallId, content, finishedAt, ...execution }) => ({
+					type: "message_committed",
+					payload: {
+						message: { role: "tool", messageId: randomUUID(), toolCallId, content, createdAt: finishedAt },
+						execution,
+					},
+				})),
+			);
 		}
 
 		async function readSnapshot() {
@@ -398,24 +424,47 @@ export class AgentLoop {
 			await append({ type: "steer_queued", payload });
 		}
 
+		let runStarted = false;
 		try {
-			await append({ type: "run_start", payload: { limits } });
-			publish({ type: "run_start", payload: { limits } });
-			const request: ContextRequest = { ...modelOptions, tools: registry.getModelTools() };
-			const prior = await readSnapshot();
 			try {
-				// 工具结果写回可能中途失败，历史补齐前拒绝开启新的交互。
+				const recovery = await history.recover?.(sessionId);
+				const prior = await history.readSnapshot(sessionId);
 				groupMessageBlocks(prior.messages);
+				if (
+					recovery &&
+					(recovery.backupPath ||
+						recovery.hints.length ||
+						recovery.interruptedRunIds.length ||
+						recovery.unappliedSteers.length)
+				)
+					publish({ type: "session_recovery", payload: recovery });
 			} catch (cause) {
 				throw operationFailure("persistence_error", cause);
 			}
 			await append({
+				type: "run_start",
+				payload: { limits, ...(continuation ? { continuedFromRunId: continuation.fromRunId } : {}) },
+			});
+			runStarted = true;
+			publish({ type: "run_start", payload: { limits } });
+			const request: ContextRequest = { ...modelOptions, tools: registry.getModelTools() };
+			// 上次接收的补充应先于本轮在终端实时接收的补充。
+			pendingSteers = [...(continuation?.steers ?? [])];
+			const verification = continuation && !signal.aborted ? await continuation.verify(signal, runId) : "";
+			await append({
 				type: "message_committed",
-				payload: { message: { role: "user", messageId: randomUUID(), createdAt: startedAt, content: prompt } },
+				payload: {
+					message: {
+						role: "user",
+						messageId: randomUUID(),
+						createdAt: startedAt,
+						content: verification ? `${prompt}\n\n${verification}` : prompt,
+					},
+				},
 			});
 
 			while (!control.checkNextTurn()) {
-				pendingSteers = steerInbox.takePending();
+				pendingSteers.push(...steerInbox.takePending());
 				let steer = pendingSteers[0];
 				while (steer && !control.checkpoint()) {
 					await recordQueuedSteer(steer);
@@ -502,7 +551,6 @@ export class AgentLoop {
 						finalCandidate = message.messageId;
 					} else {
 						const stop = control.checkToolBatch(message.toolCalls.length);
-						let outcomes: readonly ToolResult[];
 						if (stop) {
 							const error: AppError = stop.error ?? {
 								code: "tool_error",
@@ -510,7 +558,10 @@ export class AgentLoop {
 								retryable: false,
 								details: { stopReason: stop.stopReason },
 							};
-							outcomes = message.toolCalls.map((call) => notStartedResult(call, error, clock.nowIso()));
+							const outcomes = message.toolCalls.map((call) => notStartedResult(call, error, clock.nowIso()));
+							toolResults.push(...outcomes);
+							for (const result of outcomes) publish({ type: "tool_end", payload: { result } });
+							await saveToolResults(outcomes);
 						} else {
 							const batch = await dispatch(
 								registry,
@@ -518,6 +569,7 @@ export class AgentLoop {
 								{ sessionId, runId, workspaceRoot, signal },
 								{
 									onEvent: publish,
+									onResults: saveToolResults,
 									onUpdate: publish,
 									hooks: {
 										onToolStart(call) {
@@ -526,33 +578,17 @@ export class AgentLoop {
 										},
 									},
 									onStop: (error, unknown) => recordStop(batchFailure(error, unknown)),
+									...(maxToolConcurrency === undefined ? {} : { maxConcurrency: maxToolConcurrency }),
 								},
 							);
-							outcomes = batch.outcomes;
+							toolResults.push(...batch.outcomes);
 							if (batch.error && !control.stopping) {
 								const unknown =
 									!["cancelled", "persistence_error", "protocol_error"].includes(batch.error.code) &&
-									outcomes.some((result) => result.sideEffectStatus === "unknown" || result.status === "unknown");
+									batch.outcomes.some((result) => result.sideEffectStatus === "unknown" || result.status === "unknown");
 								recordStop(batchFailure(batch.error, unknown));
 							}
 							control.checkpoint();
-						}
-						toolResults.push(...outcomes);
-						for (const result of outcomes) {
-							if (stop) publish({ type: "tool_end", payload: { result } });
-							await append({ type: "tool_end", payload: { result } });
-							await append({
-								type: "message_committed",
-								payload: {
-									message: {
-										role: "tool",
-										messageId: randomUUID(),
-										toolCallId: result.toolCallId,
-										content: result.content,
-										createdAt: result.finishedAt,
-									},
-								},
-							});
 						}
 					}
 				} catch (cause) {
@@ -574,6 +610,7 @@ export class AgentLoop {
 		control.beginClosing();
 		const unappliedSteers = [...pendingSteers, ...steerInbox.close()];
 		for (const steer of unappliedSteers) {
+			if (!runStarted) break;
 			try {
 				await recordQueuedSteer(steer);
 			} catch (cause) {
@@ -597,13 +634,20 @@ export class AgentLoop {
 			finishedAt: clock.nowIso(),
 			durationMs: control.durationMs,
 		};
-		try {
-			await append({ type: "run_end", payload: { result } });
-		} catch (cause) {
-			recordStop(cause);
-			result = { ...result, stopReason: control.stopping?.stopReason ?? result.stopReason, error: control.resultError };
+		if (runStarted) {
+			try {
+				await append({ type: "run_end", payload: { result } });
+			} catch (cause) {
+				recordStop(cause);
+				result = {
+					...result,
+					stopReason: control.stopping?.stopReason ?? result.stopReason,
+					error: control.resultError,
+				};
+			}
+			publisher.finish(result);
+			if (waitForEvents) await publisher.drain();
 		}
-		publisher.finish(result);
 		return result;
 	}
 }
