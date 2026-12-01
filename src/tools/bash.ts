@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { access, type FileHandle, mkdir, open } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { access, type FileHandle, open, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { Type } from "typebox";
@@ -17,7 +19,6 @@ import type { ErrorCode } from "../shared/errors.ts";
 import type { ToolDefinition, ToolExecutionContext, ToolExecutionOutput } from "../shared/tools.ts";
 
 type BashOptions = Partial<Pick<ToolsConfig, "bashPath" | "bashDefaultTimeoutMs" | "bashMaxTimeoutMs">> & {
-	readonly logDirectory?: string;
 	readonly maxOutputBytes?: number;
 	readonly maxOutputLines?: number;
 	readonly env?: NodeJS.ProcessEnv;
@@ -74,16 +75,14 @@ async function gitBashRuntime(executable: string) {
 	}
 }
 
-function createOutputCollector(
-	log: FileHandle,
-	maxBytes: number,
-	maxLines: number,
-	onUpdate: ToolExecutionContext["onUpdate"],
-) {
+function createOutputCollector(maxBytes: number, maxLines: number, onUpdate: ToolExecutionContext["onUpdate"]) {
 	const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
 	const streamBytes = { stdout: 0, stderr: 0 };
 	let writes: Promise<void> = Promise.resolve();
+	let log: { path: string; file: FileHandle } | undefined;
 	let tail = "";
+	let bufferedBytes = 0;
+	let bufferedNewlines = 0;
 	let dropped = false;
 	let lastUpdate = Number.NEGATIVE_INFINITY;
 	let lastPreview: string | undefined;
@@ -125,13 +124,25 @@ function createOutputCollector(
 		if (!text) return writes;
 		// 合并两个管道时串行写日志，每个管道等待写入后再取下一块。
 		writes = writes.then(async () => {
+			const previous = tail;
 			tail += text;
 			// 字符数上界留出 UTF-8 截断所需的前瞻，并避免从半个代理对开始。
 			if (tail.length > maxBytes + 2) {
 				tail = tail.slice(-(maxBytes + 2)).replace(/^[\uDC00-\uDFFF]/u, "");
 				dropped = true;
 			}
-			await log.writeFile(text, "utf8");
+			if (!log) {
+				bufferedBytes += Buffer.byteLength(text, "utf8");
+				bufferedNewlines += text.match(/\n/g)?.length ?? 0;
+				const lineCount = bufferedNewlines + (text.endsWith("\n") ? 0 : 1);
+				if (bufferedBytes > maxBytes || lineCount > maxLines) {
+					const path = join(await realpath(tmpdir()), `fishcode-bash-${randomUUID()}.log`);
+					log = { path, file: await open(path, "wx", 0o600) };
+					// 超限前的输出仍在内存中，从头补写，再继续流式落盘。
+					await log.file.writeFile(previous, "utf8");
+				}
+			}
+			await log?.file.writeFile(text, "utf8");
 			publish();
 		});
 		return writes;
@@ -139,6 +150,9 @@ function createOutputCollector(
 
 	return {
 		preview,
+		get logPath() {
+			return log?.path ?? null;
+		},
 		push({ channel, chunk }: { channel: keyof typeof decoders; chunk: Buffer }) {
 			streamBytes[channel] += chunk.byteLength;
 			return append(decoders[channel].write(chunk));
@@ -146,6 +160,14 @@ function createOutputCollector(
 		async finish() {
 			await append(decoders.stdout.end() + decoders.stderr.end());
 			publish(true);
+		},
+		async close(registerLog?: (path: string, info: Stats) => void) {
+			if (!log) return;
+			try {
+				if (registerLog) registerLog(log.path, await log.file.stat());
+			} finally {
+				await log.file.close();
+			}
 		},
 	};
 }
@@ -165,12 +187,12 @@ function commandSchema(maxTimeoutMs: number) {
 export function createBashTool(
 	workspace: Workspace,
 	options: BashOptions = {},
+	registerLog?: (path: string, info: Stats) => void,
 ): ToolDefinition<ReturnType<typeof commandSchema>> {
 	const {
 		bashPath = process.env.FISHCODE_BASH_PATH ?? TOOLS_DEFAULTS.bashPath,
 		bashDefaultTimeoutMs = TOOLS_DEFAULTS.bashDefaultTimeoutMs,
 		bashMaxTimeoutMs = TOOLS_DEFAULTS.bashMaxTimeoutMs,
-		logDirectory = ".fishcode",
 		maxOutputBytes = DEFAULT_OUTPUT_BYTES,
 		maxOutputLines = DEFAULT_OUTPUT_LINES,
 		env,
@@ -187,14 +209,12 @@ export function createBashTool(
 
 	return {
 		toolName: "bash",
-		description: `在工作区根目录运行 Bash 命令。timeout 单位为秒，默认 ${bashDefaultTimeoutMs / 1000} 秒，最多 ${bashMaxTimeoutMs / 1000} 秒。返回末尾最多 ${maxOutputLines} 行、${maxOutputBytes} 字节及日志路径。工作目录限制不隔离命令的文件访问。`,
+		description: `在工作区根目录运行 Bash 命令。timeout 单位为秒，默认 ${bashDefaultTimeoutMs / 1000} 秒，最多 ${bashMaxTimeoutMs / 1000} 秒。输出超过 ${maxOutputLines} 行或 ${maxOutputBytes} 字节时，返回末尾和完整日志路径。工作目录限制不隔离命令的文件访问。`,
 		parametersSchema: commandSchema(bashMaxTimeoutMs),
 		executionMode: "sequential",
 		async execute({ command, timeout }, { signal, onUpdate }): Promise<ToolExecutionOutput> {
 			const timeoutMs =
 				timeout === undefined ? bashDefaultTimeoutMs : Math.min(Math.ceil(timeout * 1000), bashMaxTimeoutMs);
-			let logPath: string | null = null;
-			let log: FileHandle | undefined;
 			let collector: ReturnType<typeof createOutputCollector> | undefined;
 			let processResult: Awaited<ReturnType<typeof runProcess>> | undefined;
 			let sideEffectStatus: ToolExecutionOutput["sideEffectStatus"] = "none";
@@ -209,16 +229,7 @@ export function createBashTool(
 				const processEnv = childEnv(env);
 				if (gitBash) processEnv.PATH = [...gitBash.path, processEnv.PATH].filter(Boolean).join(delimiter);
 				signal.throwIfAborted();
-				const requestedLog = join(logDirectory, `bash-${randomUUID()}.log`);
-				const target = await workspace.resolveFile(requestedLog, "write");
-				signal.throwIfAborted();
-				if (await mkdir(dirname(target.path), { recursive: true, mode: 0o700 })) sideEffectStatus = "applied";
-				const checkedLog = await workspace.resolveFile(requestedLog, "write");
-				signal.throwIfAborted();
-				log = await open(checkedLog.path, "wx", 0o600);
-				sideEffectStatus = "applied";
-				logPath = (await workspace.resolveFile(checkedLog.path, "read")).path;
-				collector = createOutputCollector(log, maxOutputBytes, maxOutputLines, onUpdate);
+				collector = createOutputCollector(maxOutputBytes, maxOutputLines, onUpdate);
 
 				signal.throwIfAborted();
 				// 进入进程运行器后若收不到退出证据，不能推断命令未产生副作用。
@@ -261,7 +272,7 @@ export function createBashTool(
 				failure = { code, message: cause instanceof Error ? cause.message : "Bash 执行失败" };
 			} finally {
 				try {
-					await log?.close();
+					await collector?.close(registerLog);
 				} catch {
 					logComplete = false;
 					failure ??= { code: "tool_error", message: "无法关闭 Bash 日志" };
@@ -283,6 +294,7 @@ export function createBashTool(
 								: `Bash 因信号 ${exitSignal ?? "未知"} 退出`;
 				failure = { code: "tool_error", message: failure ? `${message}。另有错误：${failure.message}` : message };
 			}
+			const logPath = collector?.logPath ?? null;
 			const preview = collector?.preview() ?? { output: "", truncated: false, stdoutBytes: 0, stderrBytes: 0 };
 			const details = { ...preview, exitCode, exitSignal, durationMs, stopReason, logPath, logComplete, timeoutMs };
 			const title = failure?.message ?? "Bash 退出码 0";

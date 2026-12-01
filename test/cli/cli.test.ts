@@ -280,6 +280,93 @@ async function seed(sessionId: string, entries: readonly SessionEntry[] = [], wo
 	return store;
 }
 
+it("交互启动先列出当前项目历史，选择旧会话后才接收任务", async () => {
+	const store = await seed("history", [
+		{
+			schemaVersion: 1,
+			sessionId: "history",
+			runId: null,
+			entryId: "first-message",
+			timestamp,
+			type: "message_committed",
+			payload: { message: { role: "user", messageId: "previous", createdAt: timestamp, content: "以前的任务" } },
+		},
+	]);
+	const other = join(root, "other");
+	await mkdir(other);
+	await seed("other-session", [], other);
+	const model = new ScriptedModel([() => answer]);
+	const cli = launch([], model, {}, { terminal: true });
+	await vi.waitFor(() => expect(cli.output()).toContain("0. 新建会话"));
+	expect(cli.output()).toContain("以前的任务");
+	expect(cli.output()).not.toContain("other-session");
+	expect(model.requests).toHaveLength(0);
+	expect((await store.listSessions(await realpath(root))).map((session) => session.sessionId)).toEqual(["history"]);
+	cli.input.write("1\r");
+	await vi.waitFor(() => expect(cli.output()).toContain("已打开会话 history"));
+	await vi.waitFor(() => expect(cli.output()).toContain("FishCode>"));
+	expect(model.requests).toHaveLength(0);
+	cli.input.write("继续提问\r");
+	await vi.waitFor(() => expect(cli.output()).toContain("model_stop"));
+	cli.input.write("/exit\r");
+	expect(await cli.result).toBe(0);
+	expect(model.requests[0]?.messages.slice(-2).map((message) => message.content)).toEqual(["以前的任务", "继续提问"]);
+	expect((await store.listSessions(await realpath(root))).map((session) => session.sessionId)).toEqual(["history"]);
+});
+
+it("交互启动有历史时，选择 0 才创建新会话", async () => {
+	const store = await seed("history");
+	const model = new ScriptedModel([]);
+	const cli = launch([], model, {}, { terminal: true });
+	await vi.waitFor(() => expect(cli.output()).toContain("0. 新建会话"));
+	cli.input.write("9\r");
+	await vi.waitFor(() => expect(cli.output()).toContain("无效的会话选择"));
+	expect(await store.listSessions(await realpath(root))).toHaveLength(1);
+	cli.input.write("0\r");
+	await vi.waitFor(() => expect(cli.output()).toContain("FishCode>"));
+	cli.input.end();
+	expect(await cli.result).toBe(0);
+	expect(await store.listSessions(await realpath(root))).toHaveLength(2);
+	expect(model.requests).toHaveLength(0);
+});
+
+it("启动时取消选择会话，直接退出且不创建会话", async () => {
+	const store = await seed("history");
+	const cli = launch([], new ScriptedModel([]), {}, { terminal: true });
+	await vi.waitFor(() => expect(cli.output()).toContain("0. 新建会话"));
+	cli.input.write("/cancel\r");
+	expect(await cli.result).toBe(0);
+	expect(await store.listSessions(await realpath(root))).toHaveLength(1);
+});
+
+it("当前项目没有历史时直接新建会话", async () => {
+	const other = join(root, "other");
+	await mkdir(other);
+	const store = await seed("other-session", [], other);
+	const cli = launch([], new ScriptedModel([]), {}, { terminal: true });
+	await vi.waitFor(() => expect(cli.output()).toContain("FishCode>"));
+	cli.input.end();
+	expect(await cli.result).toBe(0);
+	expect(cli.output()).not.toContain("0. 新建会话");
+	expect(await store.listSessions(await realpath(root))).toHaveLength(1);
+});
+
+it("交互终端显式指定 --session 或 --prompt 时直接启动", async () => {
+	await seed("history");
+	const reopen = launch(["--session", "history"], new ScriptedModel([]), {}, { terminal: true });
+	await vi.waitFor(() => expect(reopen.output()).toContain("FishCode>"));
+	reopen.input.end();
+	expect(await reopen.result).toBe(0);
+	expect(reopen.output()).toContain("已打开会话 history");
+	expect(reopen.output()).not.toContain("0. 新建会话");
+
+	const model = new ScriptedModel([() => answer]);
+	const single = launch(["--prompt", "脚本任务"], model, {}, { terminal: true });
+	expect(await single.result).toBe(0);
+	expect(single.output()).not.toContain("0. 新建会话");
+	expect(model.requests).toHaveLength(1);
+});
+
 it("项目规则超预算时明确报错，模型调用为零", async () => {
 	await writeFile(join(root, "AGENTS.md"), "完整项目规则".repeat(12000));
 	const model = new ScriptedModel([]);

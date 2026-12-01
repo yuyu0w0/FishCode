@@ -1,9 +1,8 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createFileAccess } from "../../src/platform/file-access.ts";
 import { runProcess } from "../../src/platform/process-runner.ts";
 import { createWorkspace, type Workspace } from "../../src/platform/workspace.ts";
 import type { ToolExecutionContext } from "../../src/shared/tools.ts";
@@ -11,10 +10,11 @@ import { executeBatch } from "../../src/tool-runtime/execute-batch.ts";
 import { runToolCall } from "../../src/tool-runtime/prepare-call.ts";
 import { ToolRegistry } from "../../src/tool-runtime/registry.ts";
 import { createBashTool } from "../../src/tools/bash.ts";
-import { createReadTool } from "../../src/tools/read.ts";
+import { createBuiltinToolRegistry } from "../../src/tools/index.ts";
 
 let root: string;
 let workspace: Workspace;
+const outputFiles = new Set<string>();
 
 beforeEach(async () => {
 	root = await mkdtemp(join(tmpdir(), "fishcode-bash-"));
@@ -22,6 +22,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	await Promise.all([...outputFiles].map((path) => rm(path, { force: true })));
+	outputFiles.clear();
 	await rm(root, { recursive: true, force: true });
 });
 
@@ -41,6 +43,7 @@ function call(args: unknown, toolCallId = "bash-1") {
 
 function logPath(details: { readonly logPath?: unknown } | null) {
 	if (typeof details?.logPath !== "string") throw new Error("结果缺少日志路径");
+	outputFiles.add(details.logPath);
 	return details.logPath;
 }
 
@@ -80,15 +83,16 @@ describe("bash", () => {
 		expect(outcome).toMatchObject({
 			status: "success",
 			sideEffectStatus: "applied",
-			details: { exitCode: 0, durationMs: expect.any(Number), timeoutMs: 120000, truncated: false, logComplete: true },
+			details: { exitCode: 0, durationMs: expect.any(Number), timeoutMs: 120000, truncated: false, logPath: null },
 		});
 		expect(outcome?.content).toContain("stdout:中文");
 		expect(outcome?.content).toContain("stderr:提示");
 		expect(events.slice(0, -1).join("")).toContain("stdout:中文");
 		expect(events.at(-1)).toBe("tool_end");
+		expect(await readdir(root)).toEqual(["marker.txt"]);
 	});
 
-	it("保留退出码 1、错误输出和日志，并继续执行后续调用", async () => {
+	it("保留退出码 1 和短错误输出，并继续执行后续调用", async () => {
 		const result = await executeBatch(
 			setup(),
 			[call({ command: 'printf "failure" >&2; exit 1' }), call({ command: 'printf "next"' }, "bash-2")],
@@ -100,22 +104,23 @@ describe("bash", () => {
 			status: "error",
 			sideEffectStatus: "applied",
 			error: { code: "tool_error" },
-			details: { exitCode: 1, logComplete: true },
+			details: { exitCode: 1, logPath: null },
 		});
 		expect(outcome?.content).toContain("failure");
-		expect(await readFile(logPath(outcome?.details ?? null), "utf8")).toBe("failure");
 		expect(result.outcomes[1]).toMatchObject({ status: "success" });
+		expect(await readdir(root)).toEqual([]);
 	});
 
 	it("输出过长时保留完整字符的末尾，日志可通过 read 读取", async () => {
-		const registry = setup({ maxOutputBytes: 9 });
-		registry.register(createReadTool(createFileAccess(workspace)));
+		const registry = createBuiltinToolRegistry(workspace, { bash: { maxOutputBytes: 9 } });
 		const result = await runToolCall(registry, call({ command: 'printf "开头很长的一行\\n🙂中文\\n"' }), context());
 		expect(result).toMatchObject({
 			status: "success",
 			details: { truncated: true, output: "中文\n", logComplete: true },
 		});
 		const path = logPath(result.details);
+		expect(dirname(await realpath(path))).toBe(await realpath(tmpdir()));
+		expect(await readdir(root)).toEqual([]);
 		expect(result.content).toContain(path);
 		const log = await runToolCall(
 			registry,
@@ -124,6 +129,34 @@ describe("bash", () => {
 		);
 		expect(log.status).toBe("success");
 		expect(log.content).toContain("开头很长的一行\n🙂中文\n");
+	});
+
+	it.each([
+		["32 KiB", `first\n${"x".repeat(32762)}`, "\nlast\n"],
+		["2000 行", `first\n${"x\n".repeat(1999)}`, "last\n"],
+	])("恰好达到 %s 时留在内存，超限时补写此前的完整内容", async (_limit, atLimit, extra) => {
+		let overflow = false;
+		const registry = setup({
+			run: async (_workspace, request) => {
+				await request.onOutput?.({ channel: "stdout", chunk: Buffer.from(atLimit) });
+				if (overflow) await request.onOutput?.({ channel: "stderr", chunk: Buffer.from(extra) });
+				return { exitCode: 0, exitSignal: null, durationMs: 10, stopReason: null };
+			},
+		});
+		const short = await runToolCall(registry, call({ command: "true" }), context());
+		expect(short.details).toMatchObject({ truncated: false, logPath: null });
+		expect(short.details?.output).toBe(atLimit);
+		overflow = true;
+		const long = await runToolCall(registry, call({ command: "true" }), context());
+		expect(long.details).toMatchObject({
+			output: expect.stringMatching(/last\n$/),
+			truncated: true,
+			logComplete: true,
+		});
+		const path = logPath(long.details);
+		expect(dirname(await realpath(path))).toBe(await realpath(tmpdir()));
+		expect(await readFile(path, "utf8")).toBe(atLimit + extra);
+		expect(await readdir(root)).toEqual([]);
 	});
 
 	it("按行数保留末尾，并以每路输出独立解码跨块字符", async () => {
@@ -169,6 +202,7 @@ describe("bash", () => {
 
 	it("运行器异常后保留部分日志并标明副作用未知", async () => {
 		const registry = setup({
+			maxOutputBytes: 4,
 			run: async (_workspace, request) => {
 				await request.onOutput?.({ channel: "stderr", chunk: Buffer.from("captured") });
 				throw new Error("进程清理失败");
@@ -226,14 +260,21 @@ describe("bash", () => {
 		expect(await readdir(root)).toEqual([]);
 	});
 
-	it("拒绝未授权的日志目录", async () => {
-		const result = await runToolCall(setup({ logDirectory: join(root, "..") }), call({ command: "true" }), context());
-		expect(result).toMatchObject({ status: "error", sideEffectStatus: "none" });
-		expect(result.content).toContain("授权根");
-		expect(await readdir(root)).toEqual([]);
+	it("read 继续拒绝宽泛访问工作区以外的文件", async () => {
+		const project = join(root, "project");
+		await mkdir(project);
+		const path = join(root, "fishcode-bash-orphan.log");
+		await writeFile(path, "不属于当前工具的日志");
+		const registry = createBuiltinToolRegistry(await createWorkspace(project));
+		const result = await runToolCall(
+			registry,
+			{ toolName: "read", toolCallId: "read-log", argumentsJson: JSON.stringify({ path }) },
+			context(),
+		);
+		expect(result).toMatchObject({ status: "error", details: { reason: "outside_workspace" } });
 	});
 
-	it("超时停止进程，保留此前输出和日志", async () => {
+	it("超时停止进程，保留此前的短输出", async () => {
 		const result = await runToolCall(
 			setup(),
 			call({
@@ -245,12 +286,11 @@ describe("bash", () => {
 		expect(result).toMatchObject({
 			status: "unknown",
 			sideEffectStatus: "unknown",
-			details: { stopReason: "timeout", logComplete: true, durationMs: expect.any(Number) },
+			details: { stopReason: "timeout", logPath: null, durationMs: expect.any(Number) },
 		});
 		expect(Number(result.details?.durationMs)).toBeLessThan(8000);
 		expect(result.content).toContain("before timeout");
 		expect(result.content).not.toContain("after timeout");
-		expect(await readFile(logPath(result.details), "utf8")).toBe("before timeout\n");
 	}, 10000);
 
 	it("取消 Bash 后等待实际子进程退出", async () => {

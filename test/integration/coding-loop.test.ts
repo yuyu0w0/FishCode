@@ -195,7 +195,7 @@ it("固定模型回复驱动真实 CLI 完成定位、写测试、修改、失�
 		expect(await readFile(join(workspace, source), "utf8")).toContain(fixedReturn);
 		expect(await readFile(join(workspace, existingTest), "utf8")).toBe(initialTest);
 		expect(await readFile(join(workspace, regressionTest), "utf8")).toBe(regression);
-		expect((await readdir(workspace)).filter((name) => name !== ".fishcode").sort()).toEqual(["src", "test"]);
+		expect((await readdir(workspace)).sort()).toEqual(["src", "test"]);
 		expect(await readdir(join(workspace, "src"))).toEqual(["sum-prices.mjs"]);
 		expect((await readdir(join(workspace, "test"))).sort()).toEqual([
 			"sum-prices.regression.test.mjs",

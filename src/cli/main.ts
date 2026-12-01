@@ -141,8 +141,16 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			renderer.line(`已打开会话 ${id}`);
 			renderer.recovery(recovery);
 		};
+		const createSession = async (id: string) => {
+			const now = new Date().toISOString();
+			await store.create({ schemaVersion: 1, sessionId: id, workspaceRoot, createdAt: now, updatedAt: now });
+			renderer.line(`已创建会话 ${id}`);
+		};
+		type SessionList = Awaited<ReturnType<JsonlStore["listSessions"]>>;
 		let sessionId = args.session ?? randomUUID();
 		starting = false;
+		const startupSessions =
+			terminal && !args.session && args.prompt === undefined ? await store.listSessions(workspaceRoot) : [];
 		if (args.session) {
 			try {
 				await openSession(sessionId);
@@ -152,10 +160,8 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 				}
 				throw error;
 			}
-		} else {
-			const now = new Date().toISOString();
-			await store.create({ schemaVersion: 1, sessionId, workspaceRoot, createdAt: now, updatedAt: now });
-			renderer.line(`已创建会话 ${sessionId}`);
+		} else if (!startupSessions.length) {
+			await createSession(sessionId);
 		}
 		const cancel = () => {
 			const active = loop.getRunState(sessionId);
@@ -185,7 +191,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		});
 		const drafts = new Map<string, (SteerMessage & { runId: string | null })[]>();
 		let active: Promise<void> | null = null;
-		let selection: Awaited<ReturnType<JsonlStore["listSessions"]>> | null = null;
+		let selection: { sessions: SessionList; atStartup: boolean } | null = null;
 		let quitting = false;
 		let exitStatus = 0;
 		let lines = Promise.resolve();
@@ -202,6 +208,13 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		const prompt = () => {
 			if (terminal && !quitting && !active && !selection) write("FishCode> ");
 		};
+		function showSessionSelection(sessions: SessionList, atStartup = false) {
+			selection = { sessions, atStartup };
+			if (atStartup) renderer.line("0. 新建会话");
+			for (const [index, item] of sessions.entries())
+				renderer.line(`${index + 1}. ${item.sessionId}  ${item.lastRecordedAt}  ${item.preview || "空会话"}`);
+			renderer.line(atStartup ? "输入会话编号或 ID，输入 0 新建会话，/cancel 退出" : "输入会话编号或 ID，回车取消");
+		}
 		function startRun(
 			text: string,
 			continuation?: AgentRunInput["continuation"],
@@ -259,26 +272,41 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 				return;
 			}
 			if (selection) {
-				if (!text || text === "/cancel") {
+				const { sessions, atStartup } = selection;
+				if (atStartup && text === "/cancel") {
+					requestExit();
+					return;
+				}
+				if (!atStartup && (!text || text === "/cancel")) {
 					selection = null;
 					renderer.line("已取消选择会话");
 					prompt();
 					return;
 				}
 				const chosen = /^\d+$/.test(text)
-					? selection[Number(text) - 1]
-					: selection.find((item) => item.sessionId === text);
-				if (!chosen) {
-					renderer.line("请输入会话编号或 ID，回车可取消");
+					? sessions[Number(text) - 1]
+					: sessions.find((item) => item.sessionId === text);
+				if (!chosen && !(atStartup && text === "0")) {
+					renderer.line(
+						atStartup ? "无效的会话选择。请输入会话编号或 ID，或者输入 0 新建" : "请输入会话编号或 ID，回车可取消",
+					);
 					return;
 				}
-				selection = null;
 				try {
-					await openSession(chosen.sessionId);
-					sessionId = chosen.sessionId;
+					if (chosen) {
+						await openSession(chosen.sessionId);
+						sessionId = chosen.sessionId;
+					} else {
+						await createSession(sessionId);
+					}
 				} catch (error) {
 					report(error);
+					if (atStartup) {
+						renderer.line("请选择其他会话，输入 0 新建，或输入 /cancel 退出");
+						return;
+					}
 				}
+				selection = null;
 				prompt();
 				return;
 			}
@@ -299,10 +327,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 						prompt();
 						return;
 					}
-					selection = sessions;
-					for (const [index, item] of sessions.entries())
-						renderer.line(`${index + 1}. ${item.sessionId}  ${item.lastRecordedAt}  ${item.preview || "空会话"}`);
-					renderer.line("输入会话编号或 ID，回车取消");
+					showSessionSelection(sessions);
 					return;
 				}
 				const task = await history.findContinuation(sessionId);
@@ -368,7 +393,8 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		readline.on("SIGINT", interrupt);
 		signals.on("SIGINT", interrupt);
 		try {
-			prompt();
+			if (startupSessions.length) showSessionSelection(startupSessions, true);
+			else prompt();
 			await new Promise<void>((done) => readline.once("close", done));
 			await lines;
 			await active;
