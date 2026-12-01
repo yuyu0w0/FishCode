@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AgentLoop, type AgentRunInput } from "../agent/agent-loop.ts";
 import { buildSystemPrompt } from "../agent/system-prompt.ts";
-import { loadConfig, resolveStateRoot } from "../config/load-config.ts";
+import { resolveStateRoot } from "../config/load-config.ts";
 import { Compactor } from "../context/compactor.ts";
 import { DefaultContextManager } from "../context/manager.ts";
 import { DeepSeekClient } from "../model/deepseek-client.ts";
@@ -20,6 +20,7 @@ import type { RunResult, SteerMessage } from "../shared/runs.ts";
 import { executeBatch } from "../tool-runtime/execute-batch.ts";
 import { createBuiltinToolRegistry } from "../tools/index.ts";
 import { exitCode, startupArguments, verifyContinuation } from "./commands.ts";
+import { type InterruptSignals, loadStartupConfig } from "./first-run-setup.ts";
 import { CliRenderer } from "./render.ts";
 
 interface CliOptions {
@@ -28,10 +29,7 @@ interface CliOptions {
 	readonly input?: Readable;
 	readonly write?: (text: string) => void;
 	readonly writeError?: (text: string) => void;
-	readonly signals?: {
-		on(event: "SIGINT", listener: () => void): void;
-		off(event: "SIGINT", listener: () => void): void;
-	};
+	readonly signals?: InterruptSignals;
 	readonly terminal?: boolean;
 	readonly model?: ModelClient;
 }
@@ -66,7 +64,11 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 	try {
 		const args = startupArguments(argv);
 		const stateRoot = resolveStateRoot(env, cwd);
-		const config = await loadConfig({ ...env, FISHCODE_HOME: stateRoot });
+		const config = await loadStartupConfig(
+			{ ...env, FISHCODE_HOME: stateRoot },
+			terminal && args.prompt === undefined ? { input, write, signals } : undefined,
+		);
+		if (!config) return 130;
 		secret = config.model.apiKey;
 		const workspace = await createWorkspace(resolve(cwd, args.workspace ?? "."));
 		const workspaceRoot = await workspace.resolveDirectory();

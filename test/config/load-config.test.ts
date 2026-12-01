@@ -39,6 +39,14 @@ it("环境变量覆盖 .env 和 settings.json，缺省值随思考模式决定",
 	});
 });
 
+it.each(["deepseek-flash", "deepseek-v4-pro"])("%s 无需配置即可使用内置的上下文窗口", async (model) => {
+	await expect(
+		loadConfig({ FISHCODE_HOME: root, DEEPSEEK_API_KEY: "test-key", DEEPSEEK_MODEL: model }),
+	).resolves.toMatchObject({
+		model: { model, contextWindow: 1_048_576 },
+	});
+});
+
 it.each([
 	[{ schemaVersion: 2 }, /schemaVersion/],
 	[{ model: { apiKey: "must-not-leak" } }, /model/],

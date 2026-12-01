@@ -51,6 +51,12 @@ export type ConfigEnvironment = Readonly<Record<string, string | undefined>>;
 // Directory name only; no home resolution or filesystem access happens in F0.
 export const DEFAULT_STATE_DIRECTORY_NAME = ".fishcode";
 
+// DeepSeek 官方模型列表：https://api-docs.deepseek.com/api/list-models/
+export const DEEPSEEK_CONTEXT_WINDOWS = {
+	"deepseek-flash": 1_048_576,
+	"deepseek-v4-pro": 1_048_576,
+} as const satisfies Record<DeepSeekModel, number>;
+
 /** Official max_tokens upper bound for DeepSeek Chat Completions (checked 2026-10-29). */
 export const MAX_OUTPUT_TOKENS_LIMIT = 393216;
 
@@ -63,7 +69,7 @@ export function defaultMaxOutputTokens(thinking: ThinkingMode, reasoningEffort: 
 	return reasoningEffort === "max" ? 131072 : 65536;
 }
 
-// API key and context window deliberately have no default values.
+// 上下文窗口随模型选择，API Key 由用户提供。
 export const MODEL_DEFAULTS = {
 	baseURL: "https://api.deepseek.com",
 	model: "deepseek-flash",

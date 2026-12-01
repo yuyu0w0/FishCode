@@ -85,7 +85,7 @@ SDK 的 DeepSeek 扩展字段不能靠猜测：以安装后的实际声明为准
 |---|---|
 | DeepSeek baseURL | https://api.deepseek.com |
 | model | 默认 deepseek-flash；可选 deepseek-flash、deepseek-v4-pro（官方名称） |
-| contextWindow | 必填配置，核对所选模型的实际能力；不硬编码窗口大小 |
+| contextWindow | 按模型从内置元数据读取。官方 `deepseek-flash` 和 `deepseek-v4-pro` 都是 1048576 token，自定义服务可以覆盖。 [DeepSeek 模型列表](https://api-docs.deepseek.com/api/list-models/) |
 | maxOutputTokens | 默认不配置，按官方默认值随模式取值：thinking=disabled 为 8192；enabled 且 low/high 为 65536；enabled 且 max 为 131072。显式配置时覆盖全部模式，取值须为 1—393216（官方上限）的整数，并满足 contextWindow 预算 |
 | firstChunkTimeoutMs | 120000；首字超时，从发起请求到收到第一个流式分片的最长等待 |
 | streamIdleTimeoutMs | 60000；流空闲超时，相邻两个流式分片之间的最长间隔 |
@@ -371,7 +371,7 @@ ErrorCode 在现有 config_not_implemented、config_error、protocol_error、tra
 ### 5.4 配置入口约定
 
 - 唯一入口为 loadConfig(env, configPath?)，异步返回 Promise<ResolvedConfig>。env 是显式传入的环境变量映射，configPath 是可选配置路径。
-- ResolvedConfig 按第 3.1 节分为 model、tools、run、context 四组。defaults.ts 只声明类型和已知默认常量，不伪造 API Key、模型名或 contextWindow。
+- ResolvedConfig 按第 3.1 节分为 model、tools、run、context 四组。defaults.ts 声明类型、已知默认常量及官方模型的上下文窗口，API Key 由用户提供。
 - 入口导入时不读取文件、不访问网络、不读取或打印凭证、不创建状态目录。
 - 读取与校验实现前，调用明确拒绝：code 为 config_not_implemented，message 为“配置读取与校验尚未实现”，retryable 为 false，details 为 null。不能返回未经校验的默认配置冒充加载成功。
 - settings.json、.env 加载、环境变量映射与覆盖、路径解析、数值/版本/凭证/上下文预算校验，在第 5.5 节的配置任务中实现。

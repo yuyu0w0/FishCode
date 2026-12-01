@@ -74,7 +74,9 @@ FishCode --workspace /path/to/my-project --session '<会话ID>' --prompt '检查
 
 FishCode 启动时读取 `FISHCODE_HOME` 下的 `settings.json` 和 `.env`，状态根默认为用户目录下的 `.fishcode`。进程环境变量优先，其次是 `.env`、`settings.json` 和默认值。若要更改状态根，请在启动前设置环境变量 `FISHCODE_HOME`。配置文件支持 `model`、`tools`、`run`、`context` 四组，可声明 `schemaVersion: 1`。
 
-至少提供 `DEEPSEEK_API_KEY` 和经核对的上下文窗口。窗口可填写 `DEEPSEEK_CONTEXT_WINDOW` 或 `settings.json` 的 `model.contextWindow`。API Key 通过环境变量或状态目录里的 `.env` 提供，可参考 [.env.example](.env.example)。
+API Key 通过环境变量 `DEEPSEEK_API_KEY` 或状态目录里的 `.env` 提供。FishCode 按模型选用内置的上下文窗口。使用窗口不同的代理服务时，可通过 `DEEPSEEK_CONTEXT_WINDOW` 或 `settings.json` 的 `model.contextWindow` 覆盖默认值。[配置示例](.env.example) · [DeepSeek 模型元数据](https://api-docs.deepseek.com/api/list-models/)
+
+首次交互启动时，如果没有 `.env` 且环境变量未提供 Key，FishCode 会提示输入 Key，用 `*` 显示输入，并引导创建 `.env`。Key 以明文保存在用户的 `.fishcode` 目录，之后从其他项目启动会复用这份配置。按 `Ctrl+C` 可以取消。已有 `.env` 缺 Key 时，按提示编辑该文件。`--prompt` 和非交互启动通过环境变量或已有 `.env` 获取配置。
 
 默认使用 `deepseek-flash`，开启思考且强度为 `high`。可用 `DEEPSEEK_BASE_URL`、`DEEPSEEK_MODEL`、`DEEPSEEK_THINKING`、`DEEPSEEK_REASONING_EFFORT` 和 `DEEPSEEK_MAX_OUTPUT_TOKENS` 覆盖。工具所用 Bash 路径可在 PowerShell 配置 `$env:FISHCODE_BASH_PATH = 'C:\Program Files\Git\bin\bash.exe'`，在 Bash 配置 `export FISHCODE_BASH_PATH=/usr/bin/bash`。
 

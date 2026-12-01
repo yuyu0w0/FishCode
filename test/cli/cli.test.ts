@@ -37,7 +37,12 @@ const answer = {
 	usageIncomplete: true,
 } as const;
 
-function launch(argv: readonly string[], model: ScriptedModel, env: NodeJS.ProcessEnv = {}) {
+function launch(
+	argv: readonly string[],
+	model: ScriptedModel,
+	env: NodeJS.ProcessEnv = {},
+	{ cwd = root, terminal = false } = {},
+) {
 	const input = new PassThrough();
 	let output = "";
 	const signals = {
@@ -50,7 +55,7 @@ function launch(argv: readonly string[], model: ScriptedModel, env: NodeJS.Proce
 		},
 	};
 	const result = runCli(argv, {
-		cwd: root,
+		cwd,
 		env: {
 			...process.env,
 			FISHCODE_HOME: state,
@@ -68,10 +73,93 @@ function launch(argv: readonly string[], model: ScriptedModel, env: NodeJS.Proce
 		},
 		signals,
 		model,
-		terminal: false,
+		terminal,
 	});
 	return { input, result, output: () => output, interrupt: () => signals.handler() };
 }
+
+it("首次交互启动保存全局配置，另一个项目启动时直接复用", async () => {
+	const key = "dummy-first-setup-key";
+	const env = { DEEPSEEK_API_KEY: undefined, DEEPSEEK_CONTEXT_WINDOW: undefined };
+	const model = new ScriptedModel([]);
+	const first = launch([], model, env, { terminal: true });
+	await vi.waitFor(() => expect(first.output()).toContain("请输入 DeepSeek API Key"));
+	first.input.write(key);
+	await vi.waitFor(() => expect(first.output().endsWith("*".repeat(key.length))).toBe(true));
+	first.input.write("x\u007f");
+	await vi.waitFor(() => expect(first.output().endsWith("*\b \b")).toBe(true));
+	expect(first.output()).not.toContain(key);
+	first.input.write("\r");
+	await vi.waitFor(() => expect(first.output()).toContain("FishCode>"));
+	first.input.end();
+	expect(await first.result).toBe(0);
+	const saved = await readFile(join(state, ".env"), "utf8");
+	expect(saved).toBe(`DEEPSEEK_API_KEY=${key}\n`);
+	expect(first.output()).not.toContain(key);
+	expect(first.output()).not.toContain("请输入 DeepSeek 上下文窗口");
+	await expect(readFile(join(root, ".env"))).rejects.toMatchObject({ code: "ENOENT" });
+
+	const otherProject = join(root, "other-project");
+	await mkdir(otherProject);
+	const second = launch([], model, { ...env, DEEPSEEK_API_KEY: "  " }, { cwd: otherProject, terminal: true });
+	await vi.waitFor(() => expect(second.output()).toContain("FishCode>"));
+	second.input.end();
+	expect(await second.result).toBe(0);
+	expect(second.output()).not.toContain("请输入 DeepSeek API Key");
+	expect(await readFile(join(state, ".env"), "utf8")).toBe(saved);
+	expect(model.requests).toHaveLength(0);
+	const store = new JsonlStore(state);
+	const [session] = await store.listSessions(await realpath(root));
+	expect(session).toBeDefined();
+	const entries = await store.readEntries(session?.sessionId ?? "missing");
+	expect(entries.map((entry) => entry.type)).toEqual(["session_metadata"]);
+	expect(JSON.stringify(entries)).not.toContain(key);
+});
+
+it.each(["Ctrl+C", "EOF"])("首次配置收到 %s 时退出且不创建 .env", async (action) => {
+	const cli = launch([], new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal: true });
+	await vi.waitFor(() => expect(cli.output()).toContain("请输入 DeepSeek API Key"));
+	if (action === "Ctrl+C") cli.input.write("\u0003");
+	else cli.input.end();
+	expect(await cli.result).toBe(130);
+	await expect(readFile(join(state, ".env"))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("已有 .env 缺少 Key 时提示配置路径，保留原文件", async () => {
+	const dotenv = join(state, ".env");
+	const original = "# 自定义配置\nDEEPSEEK_CONTEXT_WINDOW=32000\n";
+	await mkdir(state);
+	await writeFile(dotenv, original);
+	const cli = launch([], new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal: true });
+	expect(await cli.result).toBe(2);
+	expect(cli.output()).toContain(dotenv);
+	expect(cli.output()).not.toContain("请输入 DeepSeek API Key");
+	expect(await readFile(dotenv, "utf8")).toBe(original);
+});
+
+it.each([
+	{ argv: ["--prompt", "检查项目"], terminal: true },
+	{ argv: [], terminal: false },
+])("非交互启动缺少 Key 时直接报错", async ({ argv, terminal }) => {
+	const cli = launch(argv, new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal });
+	expect(await cli.result).toBe(2);
+	expect(cli.output()).toContain("DEEPSEEK_API_KEY");
+	expect(cli.output()).not.toContain("请输入 DeepSeek API Key");
+	await expect(readFile(join(state, ".env"))).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("首次配置期间另一个进程已创建 .env 时使用该文件", async () => {
+	const cli = launch([], new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal: true });
+	await vi.waitFor(() => expect(cli.output()).toContain("请输入 DeepSeek API Key"));
+	const dotenv = join(state, ".env");
+	await mkdir(state);
+	await writeFile(dotenv, "DEEPSEEK_API_KEY=other-process-key\n");
+	cli.input.write("dummy-late-key\r");
+	await vi.waitFor(() => expect(cli.output()).toContain("FishCode>"));
+	cli.input.end();
+	expect(await cli.result).toBe(0);
+	expect(await readFile(dotenv, "utf8")).toBe("DEEPSEEK_API_KEY=other-process-key\n");
+});
 
 it("启动参数组装工作区、AGENTS.md、工具及会话", async () => {
 	await writeFile(join(root, "AGENTS.md"), "首轮必须完整收到这条规则。\r\n");

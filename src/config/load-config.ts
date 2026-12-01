@@ -7,6 +7,7 @@ import { Compile } from "typebox/compile";
 import {
 	CONTEXT_DEFAULTS,
 	type ConfigEnvironment,
+	DEEPSEEK_CONTEXT_WINDOWS,
 	DEFAULT_STATE_DIRECTORY_NAME,
 	defaultMaxOutputTokens,
 	MAX_OUTPUT_TOKENS_LIMIT,
@@ -37,6 +38,7 @@ const modelFields = {
 	thinking: Type.Enum(["enabled", "disabled"]),
 	reasoningEffort: Type.Enum(["low", "high", "max"]),
 };
+const modelNameSchema = Compile(modelFields.model);
 const toolFields = {
 	maxConcurrency: positive,
 	readDefaultLines: positive,
@@ -78,6 +80,18 @@ function configError(message: string): never {
 	throw Object.assign(new Error(message), { code: "config_error", retryable: false, details: null });
 }
 
+export class MissingApiKeyError extends Error {
+	readonly code = "config_error";
+	readonly retryable = false;
+	readonly details = null;
+	readonly missingDotenv: string | undefined;
+
+	constructor(message: string, missingDotenv?: string) {
+		super(message);
+		this.missingDotenv = missingDotenv;
+	}
+}
+
 async function readOptional(path: string, required = false): Promise<string | undefined> {
 	try {
 		return await readFile(path, "utf8");
@@ -107,7 +121,8 @@ export async function loadConfig(env: ConfigEnvironment, configPath?: string): P
 		const field = settingsSchema.Errors(settings)[0]?.instancePath || "/";
 		configError(`settings.json 配置无效，字段 ${field}`);
 	}
-	const dotenv = await readOptional(join(dirname(path), ".env"));
+	const dotenvPath = join(dirname(path), ".env");
+	const dotenv = await readOptional(dotenvPath);
 	const fileEnv = parseEnv(dotenv ?? "");
 	const get = (name: string) => (env[name] ?? fileEnv[name])?.trim();
 	const number = (name: string, fallback: number | null | undefined) => {
@@ -116,16 +131,25 @@ export async function loadConfig(env: ConfigEnvironment, configPath?: string): P
 		if (!/^\d+$/.test(value)) configError(`${name} 必须是整数`);
 		return Number(value);
 	};
-	const apiKey = get("DEEPSEEK_API_KEY");
-	if (!apiKey) configError("缺少 DEEPSEEK_API_KEY");
+	const apiKey = env.DEEPSEEK_API_KEY?.trim() || fileEnv.DEEPSEEK_API_KEY?.trim();
+	if (!apiKey)
+		throw new MissingApiKeyError(
+			`缺少 DEEPSEEK_API_KEY。请设置同名环境变量，或在 ${dotenvPath} 中配置。`,
+			dotenv === undefined ? dotenvPath : undefined,
+		);
+	const modelName = get("DEEPSEEK_MODEL") ?? settings.model?.model ?? MODEL_DEFAULTS.model;
+	if (!modelNameSchema.Check(modelName)) configError("配置值无效，字段 /model/model");
 	const merged = {
 		model: {
 			...MODEL_DEFAULTS,
 			...settings.model,
 			apiKey,
-			model: get("DEEPSEEK_MODEL") ?? settings.model?.model ?? MODEL_DEFAULTS.model,
+			model: modelName,
 			baseURL: get("DEEPSEEK_BASE_URL") ?? settings.model?.baseURL ?? MODEL_DEFAULTS.baseURL,
-			contextWindow: number("DEEPSEEK_CONTEXT_WINDOW", settings.model?.contextWindow),
+			contextWindow: number(
+				"DEEPSEEK_CONTEXT_WINDOW",
+				settings.model?.contextWindow ?? DEEPSEEK_CONTEXT_WINDOWS[modelName],
+			),
 			maxOutputTokens: number(
 				"DEEPSEEK_MAX_OUTPUT_TOKENS",
 				settings.model?.maxOutputTokens ?? MODEL_DEFAULTS.maxOutputTokens,
@@ -150,7 +174,6 @@ export async function loadConfig(env: ConfigEnvironment, configPath?: string): P
 		run: { ...RUN_DEFAULTS, ...settings.run },
 		context: { ...CONTEXT_DEFAULTS, ...settings.context },
 	};
-	if (merged.model.contextWindow === undefined) configError("缺少 DEEPSEEK_CONTEXT_WINDOW 或 model.contextWindow");
 	if (!effectiveSchema.Check(merged))
 		configError(`配置值无效，字段 ${effectiveSchema.Errors(merged)[0]?.instancePath || "/"}`);
 	const { model, tools, context } = merged;
