@@ -280,6 +280,111 @@ async function seed(sessionId: string, entries: readonly SessionEntry[] = [], wo
 	return store;
 }
 
+it("/context 在重启后直接显示最近一次主请求用量", async () => {
+	const store = await seed("context-usage");
+	await writeFile(join(root, "example.txt"), "测试内容");
+	const model = new ScriptedModel([
+		() => ({
+			...answer,
+			finishReason: "tool_calls",
+			message: {
+				...answer.message,
+				messageId: "tool-request",
+				toolCalls: [{ toolCallId: "read-example", toolName: "read", argumentsJson: '{"path":"example.txt"}' }],
+			},
+			usage: { inputTokens: 10000, outputTokens: 200, totalTokens: 10200, cacheHitTokens: 4000, cacheMissTokens: 6000 },
+			usageIncomplete: false,
+		}),
+		() => ({ ...answer, usage: { ...answer.usage, inputTokens: 12000 } }),
+	]);
+	expect(await launch(["--session", "context-usage", "--prompt", "检查文件"], model).result).toBe(0);
+	expect((await store.readEntries("context-usage")).at(-1)).toMatchObject({
+		type: "run_end",
+		payload: { result: { usage: { inputTokens: 22000 } } },
+	});
+	const noUsage = new ScriptedModel([() => ({ ...answer, message: { ...answer.message, messageId: "no-usage" } })]);
+	expect(await launch(["--session", "context-usage", "--prompt", "追加问题"], noUsage).result).toBe(0);
+	const before = await store.readEntries("context-usage");
+	const reopenedModel = new ScriptedModel([]);
+	const cli = launch(["--session", "context-usage"], reopenedModel);
+	cli.input.end("/context\n");
+	expect(await cli.result).toBe(0);
+	expect(cli.output()).toContain("最近一次有用量的主请求 · API 实测");
+	expect(cli.output()).toContain("输入 12,000 token · 输出 — token · 合计 — token");
+	expect(cli.output()).not.toContain("本地估算");
+	expect(cli.output()).toMatch(/预计剩余上下文 [\d,]+ \/ 21,760 token（\d+(?:\.\d)?%）/);
+	expect(reopenedModel.requests).toHaveLength(0);
+	expect(await store.readEntries("context-usage")).toEqual(before);
+});
+
+it.each([false, true])("/context 在旧会话中本地估算（超预算=%s）", async (overBudget) => {
+	const sessionId = "legacy-context";
+	const store = await seed(sessionId, [
+		{
+			schemaVersion: 1,
+			sessionId,
+			runId: null,
+			entryId: "legacy-message",
+			timestamp,
+			type: "message_committed",
+			payload: {
+				message: {
+					role: "user",
+					messageId: "legacy-message",
+					createdAt: timestamp,
+					content: "旧记录".repeat(overBudget ? 15000 : 1),
+				},
+			},
+		},
+	]);
+	const before = await store.readEntries(sessionId);
+	const model = new ScriptedModel([]);
+	const cli = launch(["--session", sessionId], model);
+	cli.input.end("/context\n");
+	expect(await cli.result).toBe(0);
+	expect(cli.output()).toContain("当前上下文 · 本地估算");
+	const estimated = /预计输入 ([\d,]+) token · 可用输入预算 21,760 token/.exec(cli.output());
+	const remaining = /预计剩余上下文 ([\d,]+) \/ 21,760 token（([\d.]+)%）/.exec(cli.output());
+	expect(estimated).not.toBeNull();
+	expect(remaining).not.toBeNull();
+	const expectedRemaining = Math.max(0, 21760 - Number(estimated?.[1]?.replaceAll(",", "")));
+	expect(Number(remaining?.[1]?.replaceAll(",", ""))).toBe(expectedRemaining);
+	expect(Number(remaining?.[2])).toBe(Number(((expectedRemaining / 21760) * 100).toFixed(1)));
+	expect(cli.output().includes("超预算")).toBe(overBudget);
+	expect(model.requests).toHaveLength(0);
+	expect(await store.readEntries(sessionId)).toEqual(before);
+});
+
+it("Run 期间输入 /context 只提示等待，不保存为补充指令", async () => {
+	const store = await seed("active-context");
+	let finish = () => {};
+	const waiting = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	const model = new ScriptedModel([
+		async () => {
+			await waiting;
+			return answer;
+		},
+	]);
+	const cli = launch(["--session", "active-context"], model);
+	cli.input.write("先处理任务\n");
+	try {
+		await vi.waitFor(() => expect(model.requests).toHaveLength(1));
+		cli.input.write("/context\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("请等待当前任务结束"));
+	} finally {
+		finish();
+		cli.input.end();
+		await cli.result;
+	}
+	expect(model.requests).toHaveLength(1);
+	const entries = await store.readEntries("active-context");
+	expect(entries.filter((entry) => entry.type === "run_start")).toHaveLength(1);
+	expect(entries.some((entry) => entry.type === "steer_queued")).toBe(false);
+	expect(cli.output()).not.toContain("本地估算");
+});
+
 it("交互启动先列出当前项目历史，选择旧会话后才接收任务", async () => {
 	const store = await seed("history", [
 		{

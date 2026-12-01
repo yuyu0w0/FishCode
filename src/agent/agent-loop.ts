@@ -544,8 +544,9 @@ export class AgentLoop {
 					const stopAfterModel = control.checkpoint();
 					if (stopAfterModel && modelFinishReason === "stop") break;
 
-					const { message } = response;
-					await append({ type: "message_committed", payload: { message } });
+					const { message, usage: requestUsage } = response;
+					const hasUsage = Object.values(requestUsage).some((tokens) => tokens !== null);
+					await append({ type: "message_committed", payload: { message, ...(hasUsage ? { requestUsage } : {}) } });
 					context.observe(sessionId, prepared.checkpoint?.checkpointId ?? null, mainRequest, response);
 					if (modelFinishReason === "stop") {
 						finalCandidate = message.messageId;

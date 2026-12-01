@@ -99,14 +99,21 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			...(config.model.maxOutputTokens === null ? {} : { maxOutputTokens: config.model.maxOutputTokens }),
 		};
 		const context = new DefaultContextManager(contextOptions);
+		const contextRequest = { ...modelOptions, tools: registry.getModelTools() };
+		const systemMessage = {
+			role: "system",
+			messageId: "system",
+			createdAt: new Date().toISOString(),
+			content: systemPrompt,
+		} as const;
 		await context.prepare(
 			{
 				sessionId: "startup",
 				historyVersion: 0,
 				checkpoint: null,
-				messages: [{ role: "system", messageId: "system", createdAt: new Date().toISOString(), content: systemPrompt }],
+				messages: [systemMessage],
 			},
-			{ ...modelOptions, tools: registry.getModelTools() },
+			contextRequest,
 			new AbortController().signal,
 		);
 		const store = new JsonlStore(stateRoot);
@@ -315,9 +322,23 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 				prompt();
 				return;
 			}
-			if (text === "/resume" || text === "/continue") {
+			if (text === "/resume" || text === "/continue" || text === "/context") {
 				if (active) {
 					renderer.line("请等待当前任务结束");
+					return;
+				}
+				if (text === "/context") {
+					const { usage, snapshot } = await history.readContextStatus(sessionId);
+					if (quitting) return;
+					if (usage) renderer.contextUsage(usage);
+					const { estimatedInputTokens, inputBudgetTokens } = context.inspect(
+						{ ...snapshot, messages: [systemMessage, ...snapshot.messages] },
+						contextRequest,
+						new AbortController().signal,
+					);
+					if (!usage) renderer.contextEstimate(estimatedInputTokens, inputBudgetTokens);
+					renderer.contextRemaining(estimatedInputTokens, inputBudgetTokens);
+					prompt();
 					return;
 				}
 				if (text === "/resume") {

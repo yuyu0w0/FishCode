@@ -1,5 +1,5 @@
 import type { ContextCheckpoint, HistorySnapshot } from "./context.ts";
-import type { Message } from "./messages.ts";
+import type { Message, TokenUsage } from "./messages.ts";
 import type { RunLimits, RunResult, SteerMessage } from "./runs.ts";
 import type { ToolResult } from "./tools.ts";
 
@@ -15,6 +15,8 @@ interface SessionEntryPayloads {
 	session_metadata: { readonly metadata: SessionMetadata };
 	message_committed: {
 		readonly message: Message;
+		/** 助手消息对应的单次主请求用量。 */
+		readonly requestUsage?: TokenUsage;
 		/** 工具的执行证据随消息保存在同一行；模型只接收 message。 */
 		readonly execution?: Omit<ToolResult, "toolCallId" | "content" | "finishedAt">;
 	};

@@ -16,6 +16,13 @@ const id = Type.String({ minLength: 1 });
 const count = Type.Integer({ minimum: 0 });
 const nullableText = Type.Union([text, Type.Null()]);
 const tokens = Type.Union([count, Type.Null()]);
+const tokenUsage = Type.Object({
+	inputTokens: tokens,
+	outputTokens: tokens,
+	totalTokens: tokens,
+	cacheHitTokens: tokens,
+	cacheMissTokens: tokens,
+});
 const details = Type.Union([Type.Object({}), Type.Null()]);
 const metadata = Type.Object({
 	sessionId: id,
@@ -101,13 +108,7 @@ const runResult = Type.Object({
 		Type.Null(),
 	]),
 	finalMessageId: nullableText,
-	usage: Type.Object({
-		inputTokens: tokens,
-		outputTokens: tokens,
-		totalTokens: tokens,
-		cacheHitTokens: tokens,
-		cacheMissTokens: tokens,
-	}),
+	usage: tokenUsage,
 	usageIncomplete: Type.Boolean(),
 	modelAttemptCount: count,
 	toolResults: Type.Array(outcome),
@@ -135,7 +136,11 @@ const entrySchema = Compile(
 		record("session_metadata", Type.Object({ metadata })),
 		record(
 			"message_committed",
-			Type.Object({ message, execution: Type.Optional(Type.Omit(outcome, ["toolCallId", "content", "finishedAt"])) }),
+			Type.Object({
+				message,
+				requestUsage: Type.Optional(tokenUsage),
+				execution: Type.Optional(Type.Omit(outcome, ["toolCallId", "content", "finishedAt"])),
+			}),
 		),
 		record(
 			"run_start",

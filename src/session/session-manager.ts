@@ -1,8 +1,19 @@
 import { randomUUID } from "node:crypto";
 import type { ContextCheckpoint, HistorySnapshot } from "../shared/context.ts";
+import type { TokenUsage } from "../shared/messages.ts";
 import type { HistoryStore, SessionEntry } from "../shared/sessions.ts";
 import { JsonlStore } from "./jsonl-store.ts";
 import { findContinuation } from "./recovery.ts";
+
+function buildSnapshot(sessionId: string, entries: readonly SessionEntry[]): HistorySnapshot {
+	const latest = entries.findLast((entry) => entry.type === "context_checkpoint");
+	return {
+		sessionId,
+		historyVersion: entries.length,
+		checkpoint: latest?.payload.checkpoint ?? null,
+		messages: entries.flatMap((entry) => (entry.type === "message_committed" ? [entry.payload.message] : [])),
+	};
+}
 
 export class SessionManager implements HistoryStore {
 	private readonly store: JsonlStore;
@@ -21,14 +32,19 @@ export class SessionManager implements HistoryStore {
 	}
 
 	async readSnapshot(sessionId: string): Promise<HistorySnapshot> {
+		return buildSnapshot(sessionId, await this.store.readEntries(sessionId));
+	}
+
+	async readContextStatus(sessionId: string): Promise<{ usage: TokenUsage | null; snapshot: HistorySnapshot }> {
 		const entries = await this.store.readEntries(sessionId);
-		const latest = entries.findLast((entry) => entry.type === "context_checkpoint");
-		return {
-			sessionId,
-			historyVersion: entries.length,
-			checkpoint: latest?.payload.checkpoint ?? null,
-			messages: entries.flatMap((entry) => (entry.type === "message_committed" ? [entry.payload.message] : [])),
-		};
+		const snapshot = buildSnapshot(sessionId, entries);
+		for (let index = entries.length - 1; index >= 0; index--) {
+			const entry = entries[index];
+			if (entry?.type !== "message_committed" || entry.payload.message.role !== "assistant") continue;
+			const usage = entry.payload.requestUsage;
+			if (usage && Object.values(usage).some((tokens) => tokens !== null)) return { usage, snapshot };
+		}
+		return { usage: null, snapshot };
 	}
 
 	append(entry: SessionEntry): Promise<number> {

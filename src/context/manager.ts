@@ -80,6 +80,22 @@ export class DefaultContextManager implements ContextManager {
 		return this.prepareWithEstimator(snapshot, request, signal, new TokenEstimator());
 	}
 
+	/** 为手动查看计算预算，即使超限也返回数字。 */
+	inspect(
+		snapshot: HistorySnapshot,
+		request: ContextRequest,
+		signal: AbortSignal,
+	): Pick<ContextResult, "estimatedInputTokens" | "inputBudgetTokens"> {
+		const { estimatedInputTokens, inputBudgetTokens } = this.prepareWithEstimator(
+			snapshot,
+			request,
+			signal,
+			new TokenEstimator(),
+			true,
+		);
+		return { estimatedInputTokens, inputBudgetTokens };
+	}
+
 	observe(sessionId: string, checkpointId: string | null, request: ModelRequest, response: ModelResponse): void {
 		const estimator = this.estimators.get(sessionId) ?? new TokenEstimator();
 		estimator.observe({ ...request, sessionId, checkpointId }, response);
@@ -95,6 +111,7 @@ export class DefaultContextManager implements ContextManager {
 		request: ContextRequest,
 		signal: AbortSignal,
 		estimator: TokenEstimator,
+		allowOverflow = false,
 	): ContextResult {
 		signal.throwIfAborted();
 		const inputBudgetTokens = inputBudget(this.options, request);
@@ -141,7 +158,7 @@ export class DefaultContextManager implements ContextManager {
 		const messages = [...prefix, ...coveredPendingUsers, ...history.slice(retainedStart)];
 		const input = { ...request, sessionId, checkpointId: checkpoint?.checkpointId ?? null, messages };
 		const estimatedInputTokens = estimator.estimate(input).tokens;
-		if (estimatedInputTokens > inputBudgetTokens) {
+		if (!allowOverflow && estimatedInputTokens > inputBudgetTokens) {
 			// 候选范围是诊断信息，只有新摘要提交后才可省略对应原文。
 			const fixedTokens = new TokenEstimator().estimate({ ...input, messages: prefix }).tokens;
 			let pendingTokens = 0;

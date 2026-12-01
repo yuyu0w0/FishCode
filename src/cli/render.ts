@@ -1,6 +1,10 @@
 import type { AgentEvent } from "../shared/events.ts";
+import type { TokenUsage } from "../shared/messages.ts";
 import type { RunResult } from "../shared/runs.ts";
 import type { SessionRecovery } from "../shared/sessions.ts";
+
+const tokenFormat = new Intl.NumberFormat("en-US");
+const percentFormat = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
 
 function terminalText(text: string): string {
 	return text.replace(/\p{Cc}/gu, (character) => (character === "\n" || character === "\t" ? character : ""));
@@ -25,6 +29,31 @@ export class CliRenderer {
 		if (report.backupPath) this.line(`会话日志备份 ${report.backupPath}`);
 		if (report.interruptedRunIds.length) this.line(`中断的任务 ${report.interruptedRunIds.join("、")}`);
 		if (report.unappliedSteers.length) this.line(`待续接的补充 ${report.unappliedSteers.length} 条`);
+	}
+
+	contextUsage(usage: TokenUsage) {
+		const { inputTokens, outputTokens, totalTokens, cacheHitTokens, cacheMissTokens } = usage;
+		const show = (tokens: number | null) => (tokens === null ? "—" : tokenFormat.format(tokens));
+		this.line("最近一次有用量的主请求 · API 实测");
+		if (cacheHitTokens !== null || cacheMissTokens !== null)
+			this.line(`输入缓存命中 ${show(cacheHitTokens)} token · 未命中 ${show(cacheMissTokens)} token`);
+		this.line(`输入 ${show(inputTokens)} token · 输出 ${show(outputTokens)} token · 合计 ${show(totalTokens)} token`);
+	}
+
+	contextEstimate(estimatedInputTokens: number, inputBudgetTokens: number) {
+		this.line("当前上下文 · 本地估算");
+		this.line(
+			`预计输入 ${tokenFormat.format(estimatedInputTokens)} token · 可用输入预算 ${tokenFormat.format(inputBudgetTokens)} token`,
+		);
+	}
+
+	contextRemaining(estimatedInputTokens: number, inputBudgetTokens: number) {
+		const remaining = Math.max(0, inputBudgetTokens - estimatedInputTokens);
+		const remainingPercent = percentFormat.format(remaining / inputBudgetTokens);
+		const status = estimatedInputTokens > inputBudgetTokens ? "（超预算）" : "";
+		this.line(
+			`预计剩余上下文 ${tokenFormat.format(remaining)} / ${tokenFormat.format(inputBudgetTokens)} token（${remainingPercent}）${status}`,
+		);
 	}
 
 	finish(result: RunResult) {
