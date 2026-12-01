@@ -812,11 +812,17 @@ npm run check
 
 **创建文件：** test/integration/coding-loop.test.ts、resume-session.test.ts；临时创建示例项目及 node:test 校验。
 
-- [ ] 用 ScriptedModel 驱动真实 read/edit/write/bash，在临时项目中完成定位→读取→修改→检查失败→修复→检查成功。
-- [ ] 至少一项集成用本地 HTTP/SSE 测试服务连接实际 SDK 和 DeepSeekClient，验证协议适配而非只测 Mock。
-- [ ] 保留命令输出、退出码、代码差异、事件和会话文件作为证据；检查命令使用 node --test 指定测试文件。
-- [ ] 增加取消、恢复与压缩后继续用例，断言不重复修改、工具结果配对和用户约束保留。
-- [ ] 用例只操作临时目录，无真实 Key，不调用收费 API，不修改 FishCode/Pi 源码作为目标夹具。
+- [x] 用 ScriptedModel 驱动真实 read/edit/write/bash，在临时项目中完成定位→读取→修改→检查失败→修复→检查成功。[编码闭环](test/integration/coding-loop.test.ts)
+- [x] 用本地 HTTP/SSE 测试服务连接实际 SDK 和 DeepSeekClient，通过 CLI 验证请求和流式响应。[CLI 测试](test/cli/cli.test.ts)
+- [x] 使用 `node --test` 指定测试文件，核对命令输出、退出码、代码差异、工具事件和会话记录。离线闭环校验 8 组工具调用和结果及最终 `run_end`。[编码闭环](test/integration/coding-loop.test.ts)
+- [ ] 补齐离线闭环证据的持久化导出。当前命令输出和差异打印到终端，Bash 日志及会话 JSONL 随临时目录清理。
+- [x] CLI 测试覆盖取消时的 Bash 子进程清理，以及重启后续接时的未知操作核查和待应用补充去重。[CLI 测试](test/cli/cli.test.ts)
+- [ ] 新增 `test/integration/resume-session.test.ts`，验证自动压缩、取消、退出后重启并继续同一任务。
+  1. 将 `sumPrices` 夹具复制到临时目录。用测试入口启动交互式 CLI 子进程，注入 `ScriptedModel`，执行真实工具。先修复源码，再用一次 Bash 调用产生带唯一标记的长输出。控制输出在工具返回上限以内，缩小测试的输入预算和近期保留量以触发真实自动压缩。由脚本模型返回合法摘要，确认会话 JSONL 已写入完整的 `context_checkpoint`，且覆盖这条长输出。
+  2. 将压缩后的首个主模型请求阻塞在可取消的同步点。发送一条补充要求，明确回归测试的断言和单独运行该测试文件的要求。收到“补充已接收”后发送 `/cancel`，等待 `run_end` 后发送 `/exit`。检查源码修复已保留，回归测试文件尚未写入，补充已持久化且仍待应用。
+  3. 新进程使用同一个工作区、`FISHCODE_HOME` 和会话 ID 启动。确认打开会话时模型调用次数为零。输入 `/continue` 后，检查第一条请求使用已保存的摘要，保留原任务约束，只带一份待应用补充，并省去已被摘要覆盖的长工具输出。
+  4. 由脚本模型调用真实 `write` 和 `bash` 补齐回归测试并运行校验。独立运行原测试和新增回归测试，核对原测试未修改、重启前后源码哈希一致、源码修复只执行一次。检查 JSONL 中工具调用与结果按 ID 配对，续接 Run 的 `continuedFromRunId` 指向被取消的 Run，补充只应用一次，续接 Run 正常结束。全过程在临时目录内断言。
+- [x] 离线闭环在临时项目副本中运行，使用固定模型回复和测试凭证。[编码闭环](test/integration/coding-loop.test.ts)
 
 **成功标准：**
 
@@ -828,7 +834,13 @@ npm run check
 
 **验证命令：** node node_modules/vitest/dist/cli.js --run test/integration；npm run check。最终只在 FishCode 运行以上命令，不运行 Pi 的整仓测试。
 
+**验收记录（2026-12-01）。** Windows 上完整离线回归 26 个文件、522 项通过，`npm run check` 通过。[验收详情](Progress.md#第-12-节编码闭环与真实-deepseek-验收)
+
 ### 12.2 真实模型效果验收（独立后续步骤）
+
+- [x] 单独通过真实 DeepSeek CLI 运行 `sumPrices` 小缺陷任务。FishCode、项目测试和独立验收均返回 `0`。核对源码修复、新增回归测试、原测试哈希，以及会话中 6 组配对的工具调用和结果。[终端结果](test/fixtures/coding-loop/result.md)
+- [x] 记录首个样本的成功数、运行耗时、用量和会话中的人为输入。当前样本通过 1/1，耗时 8.66 秒，共 15,166 token，会话只记录了初始用户任务。[实测记录](Progress.md#第-12-节编码闭环与真实-deepseek-验收)
+- [ ] 扩展到更多固定任务和重复样本，汇总成功数、人工介入、用量及失败原因。
 
 - 单独显式启用真实 DeepSeek；不得由默认测试或启动安装自动触发。
 - 准备固定仓库版本、任务、预算和校验器，记录任务成功数/总数、人工介入、耗时、用量及失败原因。
