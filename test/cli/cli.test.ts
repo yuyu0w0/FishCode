@@ -410,6 +410,7 @@ it("交互启动先列出当前项目历史，选择旧会话后才接收任务"
 	cli.input.write("1\r");
 	await vi.waitFor(() => expect(cli.output()).toContain("已打开会话 history"));
 	await vi.waitFor(() => expect(cli.output()).toContain("FishCode>"));
+	expect(cli.output()).toContain("你：以前的任务\nFishCode>");
 	expect(model.requests).toHaveLength(0);
 	cli.input.write("继续提问\r");
 	await vi.waitFor(() => expect(cli.output()).toContain("model_stop"));
@@ -457,18 +458,30 @@ it("当前项目没有历史时直接新建会话", async () => {
 });
 
 it("交互终端显式指定 --session 或 --prompt 时直接启动", async () => {
-	await seed("history");
+	await seed("history", [
+		{
+			schemaVersion: 1,
+			sessionId: "history",
+			runId: null,
+			entryId: "first-message",
+			timestamp,
+			type: "message_committed",
+			payload: { message: { role: "user", messageId: "previous", createdAt: timestamp, content: "之前的正文" } },
+		},
+	]);
 	const reopen = launch(["--session", "history"], new ScriptedModel([]), {}, { terminal: true });
 	await vi.waitFor(() => expect(reopen.output()).toContain("FishCode>"));
 	reopen.input.end();
 	expect(await reopen.result).toBe(0);
 	expect(reopen.output()).toContain("已打开会话 history");
+	expect(reopen.output()).toContain("你：之前的正文\nFishCode>");
 	expect(reopen.output()).not.toContain("0. 新建会话");
 
 	const model = new ScriptedModel([() => answer]);
-	const single = launch(["--prompt", "脚本任务"], model, {}, { terminal: true });
+	const single = launch(["--session", "history", "--prompt", "脚本任务"], model, {}, { terminal: true });
 	expect(await single.result).toBe(0);
 	expect(single.output()).not.toContain("0. 新建会话");
+	expect(single.output()).not.toContain("之前的正文");
 	expect(model.requests).toHaveLength(1);
 });
 
@@ -547,17 +560,52 @@ it("收尾中的新输入保留为草稿，恢复空闲后可重发", async () =
 	expect(cli.output().match(/有 1 条未提交草稿/g)).toHaveLength(1);
 });
 
-it("通过 /resume 切换同工作区的会话，等用户提问才请求模型", async () => {
-	const entry = {
-		schemaVersion: 1,
-		sessionId: "history",
-		runId: null,
-		entryId: "previous",
-		timestamp,
-		type: "message_committed",
-		payload: { message: { ...answer.message, role: "user", messageId: "previous", content: "历史内容" } },
-	} as const satisfies SessionEntry;
-	const store = await seed("history", [entry]);
+it("通过 /resume 切换同工作区的会话，展示历史后等待用户提问", async () => {
+	const common = { schemaVersion: 1, sessionId: "history", runId: null, timestamp, type: "message_committed" } as const;
+	const store = await seed("history", [
+		{
+			...common,
+			entryId: "previous",
+			payload: { message: { role: "user", messageId: "previous", createdAt: timestamp, content: "历史内容" } },
+		},
+		{
+			...common,
+			entryId: "tool-request",
+			payload: {
+				message: {
+					...answer.message,
+					messageId: "tool-request",
+					content: null,
+					toolCalls: [{ toolCallId: "read-file", toolName: "read", argumentsJson: '{"path":"example.txt"}' }],
+				},
+			},
+		},
+		{
+			...common,
+			entryId: "tool-result",
+			payload: {
+				message: {
+					role: "tool",
+					messageId: "tool-result",
+					createdAt: timestamp,
+					toolCallId: "read-file",
+					content: "历史工具结果",
+				},
+			},
+		},
+		{
+			...common,
+			entryId: "previous-answer",
+			payload: {
+				message: {
+					...answer.message,
+					messageId: "previous-answer",
+					content: "历史回答\n第二行",
+					reasoningContent: "历史推理",
+				},
+			},
+		},
+	]);
 	const other = join(root, "other");
 	await mkdir(other);
 	await seed("other-session", [], other);
@@ -565,15 +613,25 @@ it("通过 /resume 切换同工作区的会话，等用户提问才请求模型"
 	const cli = launch([], model);
 	cli.input.write("/resume\n");
 	await vi.waitFor(() => expect(cli.output()).toContain("历史内容"));
+	expect(cli.output()).not.toContain("历史回答");
 	expect(cli.output()).not.toContain("other-session");
 	cli.input.write("history\n");
 	await vi.waitFor(() => expect(cli.output()).toContain("已打开会话 history"));
+	expect(cli.output()).toContain("你：历史内容\nFishCode：历史回答\n第二行\n");
+	expect(cli.output()).not.toContain("历史推理");
+	expect(cli.output()).not.toContain("历史工具结果");
 	expect(model.requests).toHaveLength(0);
 	cli.input.write("继续提问\n");
 	await vi.waitFor(() => expect(cli.output()).toContain("model_stop"));
 	cli.input.write("/exit\n");
 	expect(await cli.result).toBe(0);
-	expect(model.requests[0]?.messages.slice(-2).map((message) => message.content)).toEqual(["历史内容", "继续提问"]);
+	expect(model.requests[0]?.messages.slice(-5).map((message) => message.content)).toEqual([
+		"历史内容",
+		null,
+		"历史工具结果",
+		"历史回答\n第二行",
+		"继续提问",
+	]);
 	expect((await store.readEntries("history")).at(-1)?.type).toBe("run_end");
 });
 

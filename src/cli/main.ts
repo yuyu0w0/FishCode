@@ -145,8 +145,10 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 				throw Object.assign(new Error("指定的会话属于另一个工作区"), { code: "config_error" });
 			}
 			const recovery = await history.recover(id);
+			const snapshot = args.prompt === undefined ? await history.readSnapshot(id) : undefined;
 			renderer.line(`已打开会话 ${id}`);
 			renderer.recovery(recovery);
+			if (snapshot) renderer.transcript(snapshot.messages);
 		};
 		const createSession = async (id: string) => {
 			const now = new Date().toISOString();
