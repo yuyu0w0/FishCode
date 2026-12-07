@@ -8,11 +8,13 @@ import {
 	CONTEXT_DEFAULTS,
 	type ConfigEnvironment,
 	DEEPSEEK_CONTEXT_WINDOWS,
+	DEEPSEEK_MODELS,
 	DEFAULT_STATE_DIRECTORY_NAME,
 	defaultMaxOutputTokens,
 	MAX_OUTPUT_TOKENS_LIMIT,
 	MAX_TIMEOUT_MS,
 	MODEL_DEFAULTS,
+	REASONING_EFFORTS,
 	type ResolvedConfig,
 	RUN_DEFAULTS,
 	TOOLS_DEFAULTS,
@@ -26,7 +28,7 @@ const nullable = <T extends ReturnType<typeof Type.String> | ReturnType<typeof T
 	Type.Union([value, Type.Null()]);
 const modelFields = {
 	baseURL: Type.String({ minLength: 1 }),
-	model: Type.Enum(["deepseek-flash", "deepseek-v4-pro"]),
+	model: Type.Enum(DEEPSEEK_MODELS),
 	contextWindow: positive,
 	maxOutputTokens: nullable(output),
 	firstChunkTimeoutMs: timeout,
@@ -36,7 +38,7 @@ const modelFields = {
 	retryMaxDelayMs: integer,
 	retryJitterMaxMs: integer,
 	thinking: Type.Enum(["enabled", "disabled"]),
-	reasoningEffort: Type.Enum(["low", "high", "max"]),
+	reasoningEffort: Type.Enum(REASONING_EFFORTS),
 };
 const modelNameSchema = Compile(modelFields.model);
 const toolFields = {

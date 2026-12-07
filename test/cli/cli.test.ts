@@ -355,7 +355,7 @@ it.each([false, true])("/context 在旧会话中本地估算（超预算=%s）",
 	expect(await store.readEntries(sessionId)).toEqual(before);
 });
 
-it("Run 期间输入 /context 只提示等待，不保存为补充指令", async () => {
+it.each(["/context", "/model", "/effort max"])("Run 期间输入 %s 只提示等待，不保存为补充指令", async (command) => {
 	const store = await seed("active-context");
 	let finish = () => {};
 	const waiting = new Promise<void>((resolve) => {
@@ -371,7 +371,7 @@ it("Run 期间输入 /context 只提示等待，不保存为补充指令", async
 	cli.input.write("先处理任务\n");
 	try {
 		await vi.waitFor(() => expect(model.requests).toHaveLength(1));
-		cli.input.write("/context\n");
+		cli.input.write(`${command}\n`);
 		await vi.waitFor(() => expect(cli.output()).toContain("请等待当前任务结束"));
 	} finally {
 		finish();
@@ -383,6 +383,93 @@ it("Run 期间输入 /context 只提示等待，不保存为补充指令", async
 	expect(entries.filter((entry) => entry.type === "run_start")).toHaveLength(1);
 	expect(entries.some((entry) => entry.type === "steer_queued")).toBe(false);
 	expect(cli.output()).not.toContain("本地估算");
+});
+
+it("/help 列出所有交互命令的用法和说明，无需请求模型", async () => {
+	const model = new ScriptedModel([]);
+	const cli = launch([], model);
+	cli.input.end("/help\n");
+	expect(await cli.result).toBe(0);
+	expect(cli.output().split("\n")).toEqual(
+		expect.arrayContaining([
+			expect.stringMatching(/^\/help +\S/),
+			expect.stringMatching(/^\/resume +\S/),
+			expect.stringMatching(/^\/continue +\S/),
+			expect.stringMatching(/^\/context +\S/),
+			expect.stringMatching(/^\/model \[模型名\] +\S/),
+			expect.stringMatching(/^\/effort \[low\|high\|max\|off\] +\S/),
+			expect.stringMatching(/^\/cancel +\S/),
+			expect.stringMatching(/^\/exit +\S/),
+		]),
+	);
+	expect(model.requests).toHaveLength(0);
+});
+
+it("选择模型和推理强度后使用新选项计算预算并发送任务", async () => {
+	const model = new ScriptedModel([
+		() => answer,
+		() => ({ ...answer, message: { ...answer.message, messageId: "second-answer" } }),
+	]);
+	const cli = launch([], model, {
+		DEEPSEEK_MODEL: "deepseek-flash",
+		DEEPSEEK_CONTEXT_WINDOW: "200000",
+		DEEPSEEK_MAX_OUTPUT_TOKENS: undefined,
+	});
+	try {
+		cli.input.write("/model\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("1. deepseek-flash（当前）"));
+		cli.input.write("/help\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("/model [模型名]  "));
+		cli.input.write("9\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("无效的选项"));
+		cli.input.write("2\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("模型已设为 deepseek-v4-pro"));
+
+		cli.input.write("/effort\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("4. off（当前）"));
+		cli.input.write("max\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("推理强度已设为 max"));
+		cli.input.write("/context\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("可用输入预算 66,880 token"));
+		expect(model.requests).toHaveLength(0);
+
+		cli.input.write("检查设置\n");
+		await vi.waitFor(() => expect(cli.output().match(/任务结束 model_stop/g)).toHaveLength(1));
+		cli.input.write("/effort off\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("已关闭思考"));
+		cli.input.write("关闭后再问\n");
+		await vi.waitFor(() => expect(cli.output().match(/任务结束 model_stop/g)).toHaveLength(2));
+	} finally {
+		cli.input.end();
+		await cli.result;
+	}
+	expect(model.requests).toMatchObject([
+		{ model: "deepseek-v4-pro", thinking: "enabled", reasoningEffort: "max" },
+		{ model: "deepseek-v4-pro", thinking: "disabled" },
+	]);
+	expect(
+		model.requests[1]?.messages.filter((message) => message.role === "user").map((message) => message.content),
+	).toEqual(["检查设置", "关闭后再问"]);
+});
+
+it("取消模型菜单和拒绝超预算的推理强度时保留当前设置", async () => {
+	const model = new ScriptedModel([() => answer]);
+	const cli = launch([], model, { DEEPSEEK_MODEL: "deepseek-flash", DEEPSEEK_MAX_OUTPUT_TOKENS: undefined });
+	try {
+		cli.input.write("/model\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("2. deepseek-v4-pro"));
+		cli.input.write("/cancel\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("已取消选择"));
+		cli.input.write("/effort max\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("输入预算必须大于零"));
+		expect(model.requests).toHaveLength(0);
+		cli.input.write("保持原设置\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("任务结束 model_stop"));
+	} finally {
+		cli.input.end();
+		await cli.result;
+	}
+	expect(model.requests).toMatchObject([{ model: "deepseek-flash", thinking: "disabled" }]);
 });
 
 it("交互启动先列出当前项目历史，选择旧会话后才接收任务", async () => {

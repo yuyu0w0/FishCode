@@ -49,6 +49,7 @@ export interface AgentRunInput {
 	readonly sessionId: string;
 	readonly workspaceRoot: string;
 	readonly prompt: string;
+	readonly modelOptions?: Omit<ContextRequest, "tools">;
 	readonly continuation?: {
 		readonly fromRunId: string;
 		readonly steers: readonly SteerMessage[];
@@ -219,7 +220,7 @@ export class AgentLoop {
 	}
 
 	private async runActive(
-		{ sessionId, workspaceRoot, prompt, continuation }: AgentRunInput,
+		{ sessionId, workspaceRoot, prompt, modelOptions: runModelOptions, continuation }: AgentRunInput,
 		{ control, steerInbox }: ActiveRun,
 	): Promise<RunResult> {
 		const {
@@ -237,6 +238,7 @@ export class AgentLoop {
 			clock,
 			systemPrompt,
 		} = this.dependencies;
+		const requestOptions = { ...modelOptions, ...runModelOptions };
 		const { runId, startedAt, signal, limits } = control;
 		const publisher = new EventPublisher({
 			sessionId,
@@ -447,7 +449,7 @@ export class AgentLoop {
 			});
 			runStarted = true;
 			publish({ type: "run_start", payload: { limits } });
-			const request: ContextRequest = { ...modelOptions, tools: registry.getModelTools() };
+			const request: ContextRequest = { ...requestOptions, tools: registry.getModelTools() };
 			// 上次接收的补充应先于本轮在终端实时接收的补充。
 			pendingSteers = [...(continuation?.steers ?? [])];
 			const verification = continuation && !signal.aborted ? await continuation.verify(signal, runId) : "";

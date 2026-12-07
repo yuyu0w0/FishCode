@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AgentLoop, type AgentRunInput } from "../agent/agent-loop.ts";
 import { buildSystemPrompt } from "../agent/system-prompt.ts";
+import { DEEPSEEK_MODELS } from "../config/defaults.ts";
 import { resolveStateRoot } from "../config/load-config.ts";
 import { Compactor } from "../context/compactor.ts";
 import { DefaultContextManager } from "../context/manager.ts";
@@ -19,9 +20,15 @@ import { SessionManager } from "../session/session-manager.ts";
 import type { RunResult, SteerMessage } from "../shared/runs.ts";
 import { executeBatch } from "../tool-runtime/execute-batch.ts";
 import { createBuiltinToolRegistry } from "../tools/index.ts";
-import { exitCode, startupArguments, verifyContinuation } from "./commands.ts";
+import { COMMAND_HELP, EFFORT_CHOICES, exitCode, startupArguments, verifyContinuation } from "./commands.ts";
 import { type InterruptSignals, loadStartupConfig } from "./first-run-setup.ts";
 import { CliRenderer } from "./render.ts";
+
+type ModelSelection = "model" | "effort";
+
+function pickOption<T extends string>(choices: readonly T[], input: string): T | undefined {
+	return /^\d+$/.test(input) ? choices[Number(input) - 1] : choices.find((choice) => choice === input);
+}
 
 interface CliOptions {
 	readonly cwd?: string;
@@ -92,30 +99,24 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		});
 		const client = model ?? new DeepSeekClient(config.model);
 		const contextOptions = { ...config.context, contextWindow: config.model.contextWindow };
-		const modelOptions = {
+		let modelOptions = {
 			model: config.model.model,
 			thinking: config.model.thinking,
 			reasoningEffort: config.model.reasoningEffort,
 			...(config.model.maxOutputTokens === null ? {} : { maxOutputTokens: config.model.maxOutputTokens }),
 		};
 		const context = new DefaultContextManager(contextOptions);
-		const contextRequest = { ...modelOptions, tools: registry.getModelTools() };
+		const modelTools = registry.getModelTools();
 		const systemMessage = {
 			role: "system",
 			messageId: "system",
 			createdAt: new Date().toISOString(),
 			content: systemPrompt,
 		} as const;
-		await context.prepare(
-			{
-				sessionId: "startup",
-				historyVersion: 0,
-				checkpoint: null,
-				messages: [systemMessage],
-			},
-			contextRequest,
-			new AbortController().signal,
-		);
+		const startupSnapshot = { sessionId: "startup", historyVersion: 0, checkpoint: null, messages: [systemMessage] };
+		const validateModelOptions = (options: typeof modelOptions) =>
+			context.preview(startupSnapshot, { ...options, tools: modelTools }, new AbortController().signal);
+		await validateModelOptions(modelOptions);
 		const store = new JsonlStore(stateRoot);
 		const history = new SessionManager(store);
 		const loop = new AgentLoop({
@@ -125,7 +126,6 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			context,
 			compactor: new Compactor(client, contextOptions),
 			history,
-			modelOptions,
 			limits: config.run,
 			maxToolConcurrency: config.tools.maxConcurrency,
 			executeBatch,
@@ -179,7 +179,13 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			else renderer.line("任务正在清理");
 		};
 		const run = async (prompt: string, continuation?: AgentRunInput["continuation"]) => {
-			const result = await loop.run({ sessionId, workspaceRoot, prompt, ...(continuation ? { continuation } : {}) });
+			const result = await loop.run({
+				sessionId,
+				workspaceRoot,
+				prompt,
+				modelOptions,
+				...(continuation ? { continuation } : {}),
+			});
 			renderer.finish(result);
 			return result;
 		};
@@ -200,7 +206,8 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		});
 		const drafts = new Map<string, (SteerMessage & { runId: string | null })[]>();
 		let active: Promise<void> | null = null;
-		let selection: { sessions: SessionList; atStartup: boolean } | null = null;
+		let selection: { kind: "session"; sessions: SessionList; atStartup: boolean } | { kind: ModelSelection } | null =
+			null;
 		let quitting = false;
 		let exitStatus = 0;
 		let lines = Promise.resolve();
@@ -218,11 +225,43 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			if (terminal && !quitting && !active && !selection) write("FishCode> ");
 		};
 		function showSessionSelection(sessions: SessionList, atStartup = false) {
-			selection = { sessions, atStartup };
+			selection = { kind: "session", sessions, atStartup };
 			if (atStartup) renderer.line("0. 新建会话");
 			for (const [index, item] of sessions.entries())
 				renderer.line(`${index + 1}. ${item.sessionId}  ${item.lastRecordedAt}  ${item.preview || "空会话"}`);
 			renderer.line(atStartup ? "输入会话编号或 ID，输入 0 新建会话，/cancel 退出" : "输入会话编号或 ID，回车取消");
+		}
+		function showModelSelection(kind: ModelSelection) {
+			selection = { kind };
+			const choices = kind === "model" ? DEEPSEEK_MODELS : EFFORT_CHOICES;
+			const effort = modelOptions.thinking === "disabled" ? "off" : modelOptions.reasoningEffort;
+			const current = kind === "model" ? modelOptions.model : effort;
+			renderer.line(kind === "model" ? "选择模型" : "选择推理强度，off 关闭思考");
+			for (const [index, choice] of choices.entries())
+				renderer.line(`${index + 1}. ${choice}${choice === current ? "（当前）" : ""}`);
+			renderer.line("输入编号或名称，回车取消");
+		}
+		async function applyModelSelection(kind: ModelSelection, value: string): Promise<boolean> {
+			let next: typeof modelOptions;
+			let notice: string;
+			if (kind === "model") {
+				const model = pickOption(DEEPSEEK_MODELS, value);
+				if (!model) return false;
+				next = { ...modelOptions, model };
+				notice = `模型已设为 ${model}`;
+			} else {
+				const effort = pickOption(EFFORT_CHOICES, value);
+				if (!effort) return false;
+				next =
+					effort === "off"
+						? { ...modelOptions, thinking: "disabled" }
+						: { ...modelOptions, thinking: "enabled", reasoningEffort: effort };
+				notice = effort === "off" ? "已关闭思考" : `推理强度已设为 ${effort}`;
+			}
+			await validateModelOptions(next);
+			modelOptions = next;
+			renderer.line(notice);
+			return true;
 		}
 		function startRun(
 			text: string,
@@ -280,7 +319,23 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 				requestExit();
 				return;
 			}
+			if (text === "/help") {
+				renderer.line("FishCode 交互命令");
+				for (const [usage, description] of COMMAND_HELP) renderer.line(`${usage}  ${description}`);
+				prompt();
+				return;
+			}
 			if (selection) {
+				if (selection.kind !== "session") {
+					if (!text || text === "/cancel") renderer.line("已取消选择");
+					else if (!(await applyModelSelection(selection.kind, text))) {
+						renderer.line("无效的选项，请输入编号或名称，回车可取消");
+						return;
+					}
+					selection = null;
+					prompt();
+					return;
+				}
 				const { sessions, atStartup } = selection;
 				if (atStartup && text === "/cancel") {
 					requestExit();
@@ -324,6 +379,21 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 				prompt();
 				return;
 			}
+			const modelCommand = /^\/(model|effort)(?:\s+(.+))?$/.exec(text);
+			const setting = modelCommand?.[1];
+			if (setting === "model" || setting === "effort") {
+				if (active) {
+					renderer.line("请等待当前任务结束");
+					return;
+				}
+				const value = modelCommand?.[2];
+				if (!value) showModelSelection(setting);
+				else {
+					if (!(await applyModelSelection(setting, value))) renderer.line(`无效的选项，输入 /${setting} 查看选项`);
+					prompt();
+				}
+				return;
+			}
 			if (text === "/resume" || text === "/continue" || text === "/context") {
 				if (active) {
 					renderer.line("请等待当前任务结束");
@@ -335,7 +405,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 					if (usage) renderer.contextUsage(usage);
 					const { estimatedInputTokens, inputBudgetTokens } = context.inspect(
 						{ ...snapshot, messages: [systemMessage, ...snapshot.messages] },
-						contextRequest,
+						{ ...modelOptions, tools: modelTools },
 						new AbortController().signal,
 					);
 					if (!usage) renderer.contextEstimate(estimatedInputTokens, inputBudgetTokens);
@@ -377,7 +447,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 				return;
 			}
 			if (/^\/[a-z]+$/.test(text)) {
-				renderer.line(`未知命令 ${text}`);
+				renderer.line(`未知命令 ${text}，输入 /help 查看用法`);
 				prompt();
 				return;
 			}

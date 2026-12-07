@@ -2,7 +2,13 @@ import type {
 	ChatCompletionAssistantMessageParam,
 	ChatCompletionCreateParamsStreaming,
 } from "openai/resources/chat/completions";
-import { defaultMaxOutputTokens, MAX_OUTPUT_TOKENS_LIMIT, MODEL_DEFAULTS } from "../config/defaults.ts";
+import {
+	DEEPSEEK_MODELS,
+	defaultMaxOutputTokens,
+	MAX_OUTPUT_TOKENS_LIMIT,
+	MODEL_DEFAULTS,
+	REASONING_EFFORTS,
+} from "../config/defaults.ts";
 import type { Message, ModelFinishReason, TokenUsage } from "../shared/messages.ts";
 import { type ModelRequest, ModelRequestError } from "./types.ts";
 
@@ -33,10 +39,9 @@ export function buildDeepSeekRequest(request: ModelRequest): DeepSeekRequest {
 	// 摘要请求关闭思考并移除工具声明，正文请求使用调用方配置或默认值。
 	const thinking = request.purpose === "summary" ? "disabled" : (request.thinking ?? MODEL_DEFAULTS.thinking);
 	const effort = request.reasoningEffort ?? MODEL_DEFAULTS.reasoningEffort;
-	if (model !== "deepseek-flash" && model !== "deepseek-v4-pro") configError("model", "Unsupported DeepSeek model");
+	if (!DEEPSEEK_MODELS.includes(model)) configError("model", "Unsupported DeepSeek model");
 	if (thinking !== "enabled" && thinking !== "disabled") configError("thinking", "Unsupported thinking mode");
-	if (effort !== "low" && effort !== "high" && effort !== "max")
-		configError("reasoningEffort", "Unsupported reasoning effort");
+	if (!REASONING_EFFORTS.includes(effort)) configError("reasoningEffort", "Unsupported reasoning effort");
 	if (request.purpose !== undefined && request.purpose !== "agent" && request.purpose !== "summary")
 		configError("purpose", "Unsupported request purpose");
 	const maxTokens = request.maxOutputTokens ?? defaultMaxOutputTokens(thinking, effort);

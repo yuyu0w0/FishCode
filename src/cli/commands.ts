@@ -1,10 +1,24 @@
 import { parseArgs } from "node:util";
 import type { AgentRunInput } from "../agent/agent-loop.ts";
+import { DEEPSEEK_MODELS, REASONING_EFFORTS } from "../config/defaults.ts";
 import type { Workspace } from "../platform/workspace.ts";
 import type { ToolCall } from "../shared/messages.ts";
 import type { RunResult } from "../shared/runs.ts";
 import { runToolCall } from "../tool-runtime/prepare-call.ts";
 import type { ToolRegistry } from "../tool-runtime/registry.ts";
+
+export const EFFORT_CHOICES = [...REASONING_EFFORTS, "off"] as const;
+
+export const COMMAND_HELP = [
+	["/help", "显示所有交互命令的用法。"],
+	["/resume", "打开当前工作区的历史会话，并显示已保存的问答。"],
+	["/continue", "续接当前会话中最近一次中断或未完成的任务。"],
+	["/context", "查看最近一次模型请求的用量或本地估算，以及剩余的输入预算。"],
+	["/model [模型名]", `打开模型菜单，或直接切换到指定模型。可选 ${DEEPSEEK_MODELS.join("、")}。`],
+	[`/effort [${EFFORT_CHOICES.join("|")}]`, "打开推理强度菜单，或直接设置强度。off 关闭思考。"],
+	["/cancel", "取消当前任务或菜单选择。启动时取消会话选择会退出。"],
+	["/exit", "退出 FishCode。有运行中的任务时，先取消并等待收尾。"],
+] as const;
 
 export function startupArguments(args: readonly string[]) {
 	const { values, tokens } = parseArgs({

@@ -1,8 +1,11 @@
 import type { RunLimits } from "../shared/runs.ts";
 
-export type DeepSeekModel = "deepseek-flash" | "deepseek-v4-pro";
+export const DEEPSEEK_MODELS = ["deepseek-flash", "deepseek-v4-pro"] as const;
+export const REASONING_EFFORTS = ["low", "high", "max"] as const;
+
+export type DeepSeekModel = (typeof DEEPSEEK_MODELS)[number];
 export type ThinkingMode = "enabled" | "disabled";
-export type ReasoningEffort = "low" | "high" | "max";
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
 
 export interface ModelConfig {
 	readonly apiKey: string;
