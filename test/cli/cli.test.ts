@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { runCli } from "../../src/cli/main.ts";
+import { type CliOptions, runCli } from "../../src/cli/main.ts";
 import { resolveBash } from "../../src/platform/process-runner.ts";
 import { JsonlStore } from "../../src/session/jsonl-store.ts";
 import type { SessionEntry } from "../../src/shared/sessions.ts";
@@ -44,9 +44,9 @@ function launch(
 	env: NodeJS.ProcessEnv = {},
 	{
 		cwd = root,
-		terminal = false,
 		tuiTerminal,
-	}: { cwd?: string; terminal?: boolean | { stdin: boolean; stdout: boolean }; tuiTerminal?: SimulatedTerminal } = {},
+		terminal = Boolean(tuiTerminal),
+	}: Pick<CliOptions, "cwd" | "terminal" | "tuiTerminal"> = {},
 ) {
 	const input = new PassThrough();
 	let output = "";
@@ -59,7 +59,7 @@ function launch(
 			this.handler = () => {};
 		},
 	};
-	const result = runCli(terminal && !tuiTerminal && !argv.includes("--prompt") ? ["--no-tui", ...argv] : argv, {
+	const result = runCli(argv, {
 		cwd,
 		env: {
 			...process.env,
@@ -84,7 +84,14 @@ function launch(
 	return { input, result, output: () => output, interrupt: () => signals.handler() };
 }
 
+function exitTui(screen: SimulatedTerminal, cli: ReturnType<typeof launch>) {
+	if (screen.active) screen.send("/exit\r");
+	cli.input.end();
+	return cli.result;
+}
+
 it("默认 TUI 在普通目录中编辑中文、完成首轮问答并释放终端", async () => {
+	vi.stubEnv("GIT_CEILING_DIRECTORIES", tmpdir());
 	const screen = new SimulatedTerminal();
 	let finish = () => {};
 	const waiting = new Promise<void>((resolve) => {
@@ -100,7 +107,7 @@ it("默认 TUI 在普通目录中编辑中文、完成首轮问答并释放终�
 			return answer;
 		},
 	]);
-	const cli = launch(["--workspace", root], model, {}, { terminal: true, tuiTerminal: screen });
+	const cli = launch(["--workspace", root], model, {}, { tuiTerminal: screen });
 	try {
 		await vi.waitFor(() => expect(screen.text).toContain("已创建会话"));
 		expect(screen.text).toContain(root);
@@ -116,9 +123,7 @@ it("默认 TUI 在普通目录中编辑中文、完成首轮问答并释放终�
 		expect(cli.output()).toBe("");
 	} finally {
 		finish();
-		if (screen.active) screen.send("/exit\r");
-		cli.input.end();
-		await cli.result;
+		await exitTui(screen, cli);
 	}
 	expect(await cli.result).toBe(0);
 	expect(screen.active).toBe(false);
@@ -144,6 +149,42 @@ it.each([
 	expect(model.requests).toHaveLength(1);
 });
 
+it.each(["--prompt", "--no-tui", "回退", "TUI"])("%s 不显示分片中的密钥前缀，普通结尾仍完整显示", async (mode) => {
+	const screen = new SimulatedTerminal();
+	if (mode === "回退")
+		screen.start = () => {
+			throw new Error("模拟启动失败");
+		};
+	let prefix = "";
+	const model = new ScriptedModel([
+		async (request, options) => {
+			for (const text of ["收到 offline-", "key 后缀 off"]) {
+				await options.onEvent?.({
+					type: "model_delta",
+					payload: { requestId: request.requestId, attemptId: "a", channel: "content", text },
+				});
+				if (text.startsWith("收到")) {
+					await vi.waitFor(() => expect(cli.output() + screen.text).toContain("收到"));
+					prefix = cli.output() + screen.text;
+				}
+			}
+			return { ...answer, message: { ...answer.message, content: "收到 offline-key 后缀 off" } };
+		},
+	]);
+	const argv = mode === "--prompt" ? ["--prompt", "测试"] : mode === "--no-tui" ? ["--no-tui"] : [];
+	const cli = launch(argv, model, {}, { tuiTerminal: screen });
+	if (mode === "TUI") {
+		await vi.waitFor(() => expect(screen.text).toContain("空闲"));
+		screen.send("测试\r");
+		await vi.waitFor(() => expect(screen.text).toContain("任务结束"));
+		screen.send("/exit\r");
+	} else cli.input.end("测试\r");
+	expect(await cli.result).toBe(0);
+	expect(prefix).toContain("收到");
+	expect(prefix).not.toContain("offline-");
+	expect(cli.output() + screen.text).toContain("收到 [已隐藏] 后缀 off");
+});
+
 it("首次配置释放输入后启动 TUI，编辑区和分段回答都过滤密钥与终端控制字符", async () => {
 	const screen = new SimulatedTerminal();
 	const key = "private-test-token";
@@ -158,7 +199,7 @@ it("首次配置释放输入后启动 TUI，编辑区和分段回答都过滤密
 			return answer;
 		},
 	]);
-	const cli = launch([], model, { DEEPSEEK_API_KEY: undefined }, { terminal: true, tuiTerminal: screen });
+	const cli = launch([], model, { DEEPSEEK_API_KEY: undefined }, { tuiTerminal: screen });
 	await vi.waitFor(() => expect(cli.output()).toContain("请输入 DeepSeek API Key"));
 	expect(screen.active).toBe(false);
 	cli.input.write(`${key}\r`);
@@ -189,15 +230,14 @@ it("TUI 页首按指定工作区显示分支，找不到 Git 时仍可打开项�
 	for (const git of [true, false]) {
 		if (!git) vi.stubEnv("PATH", "");
 		const screen = new SimulatedTerminal();
-		const cli = launch(["--workspace", project], new ScriptedModel([]), {}, { terminal: true, tuiTerminal: screen });
+		const cli = launch(["--workspace", project], new ScriptedModel([]), {}, { tuiTerminal: screen });
 		try {
 			await vi.waitFor(() => expect(screen.text).toContain(git ? "空闲" : "输入会话编号"));
 			expect(screen.text).toContain(project);
 			expect(screen.text.includes("feature/demo")).toBe(git);
 			expect(cli.output()).toBe("");
 		} finally {
-			if (screen.active) screen.send("/exit\r");
-			await cli.result;
+			await exitTui(screen, cli);
 		}
 	}
 });
@@ -207,7 +247,7 @@ it.each(["1", "0", "/cancel", "--session"])("TUI 启动时选择 %s，不自动�
 	const screen = new SimulatedTerminal();
 	const model = new ScriptedModel([]);
 	const explicit = choice === "--session";
-	const cli = launch(explicit ? ["--session", "history"] : [], model, {}, { terminal: true, tuiTerminal: screen });
+	const cli = launch(explicit ? ["--session", "history"] : [], model, {}, { tuiTerminal: screen });
 	try {
 		if (!explicit) {
 			await vi.waitFor(() => expect(screen.text).toContain("0. 新建会话"));
@@ -222,8 +262,7 @@ it.each(["1", "0", "/cancel", "--session"])("TUI 启动时选择 %s，不自动�
 			expect(screen.text).toContain("空闲");
 		}
 	} finally {
-		if (screen.active) screen.send("/exit\r");
-		await cli.result;
+		await exitTui(screen, cli);
 	}
 	expect(model.requests).toHaveLength(0);
 	expect(await store.listSessions(await realpath(root))).toHaveLength(choice === "0" ? 2 : 1);
@@ -236,7 +275,7 @@ it("TUI 在模型只返回完整回复时也能看到答案，重新打开后内
 	const model = new ScriptedModel([() => answer]);
 	for (const first of [true, false]) {
 		const screen = new SimulatedTerminal();
-		const cli = launch(["--session", "one-answer"], model, {}, { terminal: true, tuiTerminal: screen });
+		const cli = launch(["--session", "one-answer"], model, {}, { tuiTerminal: screen });
 		try {
 			await vi.waitFor(() => expect(screen.text).toContain("已打开会话 one-answer"));
 			if (first) screen.send("请求完整回答\r");
@@ -244,15 +283,29 @@ it("TUI 在模型只返回完整回复时也能看到答案，重新打开后内
 			expect(screen.text).toContain("你：请求完整回答");
 			expect(model.requests).toHaveLength(1);
 		} finally {
-			if (screen.active) screen.send("/exit\r");
-			await cli.result;
+			await exitTui(screen, cli);
 		}
+	}
+});
+
+it("TUI 在模型菜单按 Esc 只取消选择", async () => {
+	const screen = new SimulatedTerminal();
+	const cli = launch([], new ScriptedModel([]), {}, { tuiTerminal: screen });
+	try {
+		await vi.waitFor(() => expect(screen.text).toContain("空闲"));
+		screen.send("/model\r");
+		await vi.waitFor(() => expect(screen.text).toContain("等待选择"));
+		screen.key("\u001b");
+		await vi.waitFor(() => expect(screen.text).toContain("已取消选择"));
+		expect(screen.active).toBe(true);
+	} finally {
+		await exitTui(screen, cli);
 	}
 });
 
 it("TUI 指定不存在的会话时在界面内报告错误、脱敏并释放终端", async () => {
 	const screen = new SimulatedTerminal();
-	const cli = launch(["--session", "offline-key"], new ScriptedModel([]), {}, { terminal: true, tuiTerminal: screen });
+	const cli = launch(["--session", "offline-key"], new ScriptedModel([]), {}, { tuiTerminal: screen });
 	expect(await cli.result).toBe(2);
 	await vi.waitFor(() => expect(screen.text).toContain("没有找到会话 [已隐藏]"));
 	expect(screen.output).not.toContain("offline-key");
@@ -275,7 +328,7 @@ it.each(["start", "write"])("TUI 初始化 %s 失败后先释放键盘和光标�
 		};
 	} else screen.write = fail;
 	const model = new ScriptedModel([() => answer]);
-	const cli = launch([], model, {}, { terminal: true, tuiTerminal: screen });
+	const cli = launch([], model, {}, { tuiTerminal: screen });
 	await vi.waitFor(() => expect(cli.output()).toContain("FishCode>"));
 	expect(screen.active).toBe(false);
 	expect(screen.cursorVisible).toBe(true);
@@ -302,7 +355,7 @@ it("首次交互启动保存全局配置，另一个项目启动时直接复用"
 	const key = "dummy-first-setup-key";
 	const env = { DEEPSEEK_API_KEY: undefined, DEEPSEEK_CONTEXT_WINDOW: undefined };
 	const model = new ScriptedModel([]);
-	const first = launch([], model, env, { terminal: true });
+	const first = launch(["--no-tui"], model, env, { terminal: true });
 	await vi.waitFor(() => expect(first.output()).toContain("请输入 DeepSeek API Key"));
 	first.input.write(key);
 	await vi.waitFor(() => expect(first.output().endsWith("*".repeat(key.length))).toBe(true));
@@ -321,7 +374,7 @@ it("首次交互启动保存全局配置，另一个项目启动时直接复用"
 
 	const otherProject = join(root, "other-project");
 	await mkdir(otherProject);
-	const second = launch([], model, { ...env, DEEPSEEK_API_KEY: "  " }, { cwd: otherProject, terminal: true });
+	const second = launch(["--no-tui"], model, { ...env, DEEPSEEK_API_KEY: "  " }, { cwd: otherProject, terminal: true });
 	await vi.waitFor(() => expect(second.output()).toContain("FishCode>"));
 	second.input.end();
 	expect(await second.result).toBe(0);
@@ -337,7 +390,7 @@ it("首次交互启动保存全局配置，另一个项目启动时直接复用"
 });
 
 it.each(["Ctrl+C", "EOF"])("首次配置收到 %s 时退出且不创建 .env", async (action) => {
-	const cli = launch([], new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal: true });
+	const cli = launch(["--no-tui"], new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal: true });
 	await vi.waitFor(() => expect(cli.output()).toContain("请输入 DeepSeek API Key"));
 	if (action === "Ctrl+C") cli.input.write("\u0003");
 	else cli.input.end();
@@ -350,7 +403,7 @@ it("已有 .env 缺少 Key 时提示配置路径，保留原文件", async () =>
 	const original = "# 自定义配置\nDEEPSEEK_CONTEXT_WINDOW=32000\n";
 	await mkdir(state);
 	await writeFile(dotenv, original);
-	const cli = launch([], new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal: true });
+	const cli = launch(["--no-tui"], new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal: true });
 	expect(await cli.result).toBe(2);
 	expect(cli.output()).toContain(dotenv);
 	expect(cli.output()).not.toContain("请输入 DeepSeek API Key");
@@ -369,7 +422,7 @@ it.each([
 });
 
 it("首次配置期间另一个进程已创建 .env 时使用该文件", async () => {
-	const cli = launch([], new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal: true });
+	const cli = launch(["--no-tui"], new ScriptedModel([]), { DEEPSEEK_API_KEY: undefined }, { terminal: true });
 	await vi.waitFor(() => expect(cli.output()).toContain("请输入 DeepSeek API Key"));
 	const dotenv = join(state, ".env");
 	await mkdir(state);
@@ -708,7 +761,7 @@ it("交互启动先列出当前项目历史，选择旧会话后才接收任务"
 	await mkdir(other);
 	await seed("other-session", [], other);
 	const model = new ScriptedModel([() => answer]);
-	const cli = launch([], model, {}, { terminal: true });
+	const cli = launch(["--no-tui"], model, {}, { terminal: true });
 	await vi.waitFor(() => expect(cli.output()).toContain("0. 新建会话"));
 	expect(cli.output()).toContain("以前的任务");
 	expect(cli.output()).not.toContain("other-session");
@@ -730,7 +783,7 @@ it("交互启动先列出当前项目历史，选择旧会话后才接收任务"
 it("交互启动有历史时，选择 0 才创建新会话", async () => {
 	const store = await seed("history");
 	const model = new ScriptedModel([]);
-	const cli = launch([], model, {}, { terminal: true });
+	const cli = launch(["--no-tui"], model, {}, { terminal: true });
 	await vi.waitFor(() => expect(cli.output()).toContain("0. 新建会话"));
 	cli.input.write("9\r");
 	await vi.waitFor(() => expect(cli.output()).toContain("无效的会话选择"));
@@ -745,7 +798,7 @@ it("交互启动有历史时，选择 0 才创建新会话", async () => {
 
 it("启动时取消选择会话，直接退出且不创建会话", async () => {
 	const store = await seed("history");
-	const cli = launch([], new ScriptedModel([]), {}, { terminal: true });
+	const cli = launch(["--no-tui"], new ScriptedModel([]), {}, { terminal: true });
 	await vi.waitFor(() => expect(cli.output()).toContain("0. 新建会话"));
 	cli.input.write("/cancel\r");
 	expect(await cli.result).toBe(0);
@@ -756,7 +809,7 @@ it("当前项目没有历史时直接新建会话", async () => {
 	const other = join(root, "other");
 	await mkdir(other);
 	const store = await seed("other-session", [], other);
-	const cli = launch([], new ScriptedModel([]), {}, { terminal: true });
+	const cli = launch(["--no-tui"], new ScriptedModel([]), {}, { terminal: true });
 	await vi.waitFor(() => expect(cli.output()).toContain("FishCode>"));
 	cli.input.end();
 	expect(await cli.result).toBe(0);
@@ -776,7 +829,7 @@ it("交互终端显式指定 --session 或 --prompt 时直接启动", async () =
 			payload: { message: { role: "user", messageId: "previous", createdAt: timestamp, content: "之前的正文" } },
 		},
 	]);
-	const reopen = launch(["--session", "history"], new ScriptedModel([]), {}, { terminal: true });
+	const reopen = launch(["--no-tui", "--session", "history"], new ScriptedModel([]), {}, { terminal: true });
 	await vi.waitFor(() => expect(reopen.output()).toContain("FishCode>"));
 	reopen.input.end();
 	expect(await reopen.result).toBe(0);

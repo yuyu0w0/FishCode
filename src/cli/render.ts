@@ -13,13 +13,36 @@ export function terminalText(text: string): string {
 	);
 }
 
+export function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
 export class CliRenderer {
 	private readonly write: (text: string) => void;
+	private readonly writeContent: (text: string) => void;
+	private readonly secret: string;
+	private pending = "";
 	private streaming = false;
 	private lastResult: string | null = null;
 
-	constructor(write: (text: string) => void) {
+	constructor(write: (text: string) => void, secret: string, writeContent?: (text: string) => void) {
 		this.write = write;
+		this.secret = secret;
+		this.writeContent =
+			writeContent ??
+			((text) => {
+				write(text);
+				this.streaming = true;
+			});
+	}
+
+	private stream(text: string) {
+		// 只暂存可能跨分片的密钥前缀，其余正文立即显示。
+		const safe = (this.pending + terminalText(text)).replaceAll(this.secret, "[已隐藏]");
+		let end = Math.max(0, safe.length - this.secret.length + 1);
+		while (end < safe.length && !this.secret.startsWith(safe.slice(end))) end++;
+		this.pending = safe.slice(end);
+		if (end) this.writeContent(safe.slice(0, end));
 	}
 
 	line(text: string) {
@@ -76,10 +99,11 @@ export class CliRenderer {
 	async publish(event: AgentEvent): Promise<void> {
 		switch (event.type) {
 			case "model_delta":
-				if (event.payload.channel === "content") {
-					this.write(terminalText(event.payload.text));
-					this.streaming = true;
-				}
+				if (event.payload.channel === "content") this.stream(event.payload.text);
+				break;
+			case "turn_end":
+				if (this.pending) this.writeContent(this.pending);
+				this.pending = "";
 				break;
 			case "tool_start":
 				this.line(`工具开始 ${event.payload.toolName} (${event.payload.toolCallId})`);

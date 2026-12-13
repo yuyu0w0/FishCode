@@ -2,8 +2,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
 	Container,
+	getKeybindings,
 	getTerminalColorMode,
 	Input,
+	isKeyRelease,
 	styleText,
 	type Terminal,
 	Text,
@@ -14,16 +16,28 @@ import manifest from "../../package.json" with { type: "json" };
 import type { InteractionController, InteractionUi } from "../interaction/controller.ts";
 import type { EventSink } from "../shared/events.ts";
 import { createLineUi } from "./line-ui.ts";
-import { CliRenderer } from "./render.ts";
+import { CliRenderer, errorMessage } from "./render.ts";
 
-export async function startTui(terminal: Terminal, workspaceRoot: string, redact: (text: string) => string) {
-	const branch = await promisify(execFile)("git", ["-C", workspaceRoot, "symbolic-ref", "--quiet", "--short", "HEAD"], {
-		windowsHide: true,
-		timeout: 1500,
-	}).then(
-		({ stdout }) => stdout.trim(),
-		() => "",
-	);
+export async function startTui(
+	terminal: Terminal,
+	workspaceRoot: string,
+	redact: (text: string) => string,
+	secret: string,
+) {
+	let branch = "";
+	try {
+		const { stdout } = await promisify(execFile)(
+			"git",
+			["-C", workspaceRoot, "symbolic-ref", "--quiet", "--short", "HEAD"],
+			{
+				windowsHide: true,
+				timeout: 1500,
+			},
+		);
+		branch = stdout.trim();
+	} catch {
+		// 普通目录、分离的 HEAD 或不允许启动 Git 时省略分支。
+	}
 	const screen = new TuiMainScreen(terminal, true);
 	const conversation = new Container();
 	const status = new Text("正在启动", 0, 0);
@@ -61,13 +75,25 @@ export async function startTui(terminal: Terminal, workspaceRoot: string, redact
 		screen.requestRender();
 	}
 	function report(error: unknown) {
-		line(error instanceof Error ? error.message : String(error));
+		line(errorMessage(error));
 	}
+	let selecting = false;
 	function ready() {
+		selecting = false;
 		status.setText("空闲 · /help 帮助 · /exit 退出");
 		screen.requestRender();
 	}
-	const renderer = new CliRenderer(line);
+	let reply: Text | undefined;
+	let content = "";
+	const renderer = new CliRenderer(line, secret, (delta) => {
+		if (!reply) {
+			reply = new Text("", 0, 0);
+			conversation.addChild(reply);
+		}
+		content += delta;
+		reply.setText(`FishCode：${content}`);
+		screen.requestRender();
+	});
 	const notices = createLineUi({ renderer, prompt: ready, report, close });
 	const ui: InteractionUi = {
 		show(output) {
@@ -77,28 +103,21 @@ export async function startTui(terminal: Terminal, workspaceRoot: string, redact
 				return;
 			}
 			if (output.kind === "session_opened" || output.kind === "session_created") conversation.clear();
-			if (output.kind === "session_menu" || output.kind === "option_menu") status.setText("等待选择");
+			if (output.kind === "session_menu" || output.kind === "option_menu") {
+				selecting = true;
+				status.setText("等待选择");
+			}
 			notices.show(output);
 		},
 	};
-	let reply: Text | undefined;
-	let content = "";
 	const events: EventSink = {
 		async publish(event) {
 			if (event.type === "turn_start") {
 				reply = undefined;
 				content = "";
 			}
+			await renderer.publish(event);
 			if (event.type === "turn_end" && !content && event.payload.content) line(`FishCode：${event.payload.content}`);
-			if (event.type !== "model_delta") return renderer.publish(event);
-			if (event.payload.channel !== "content") return;
-			if (!reply) {
-				reply = new Text("", 0, 0);
-				conversation.addChild(reply);
-			}
-			content += event.payload.text;
-			reply.setText(`FishCode：${redact(content)}`);
-			screen.requestRender();
 		},
 	};
 	return {
@@ -110,7 +129,14 @@ export async function startTui(terminal: Terminal, workspaceRoot: string, redact
 				editor.setValue("");
 				void controller.submit(value);
 			};
-			editor.onEscape = () => controller.interrupt();
+			editor.onEscape = () => {
+				if (selecting) void controller.submit("/cancel");
+			};
+			screen.addInputListener((data) => {
+				if (isKeyRelease(data) || !getKeybindings().matches(data, "tui.input.copy")) return;
+				controller.interrupt();
+				return { consume: true };
+			});
 			screen.setFocus(editor);
 			return closed;
 		},

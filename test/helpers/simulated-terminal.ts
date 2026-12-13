@@ -46,10 +46,18 @@ export class SimulatedTerminal implements Terminal {
 		this.cursorVisible = true;
 	}
 	async drainInput() {}
-	moveBy() {}
-	clearLine() {}
-	clearFromCursor() {}
-	clearScreen() {}
+	moveBy(lines: number) {
+		if (lines) this.write(`\u001b[${Math.abs(lines)}${lines > 0 ? "B" : "A"}`);
+	}
+	clearLine() {
+		this.write("\u001b[K");
+	}
+	clearFromCursor() {
+		this.write("\u001b[J");
+	}
+	clearScreen() {
+		this.write("\u001b[2J\u001b[H");
+	}
 	setTitle() {}
 	setProgress() {}
 	setProgramStatus() {}

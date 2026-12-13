@@ -24,10 +24,10 @@ import { createBuiltinToolRegistry } from "../tools/index.ts";
 import { startupArguments } from "./arguments.ts";
 import { type InterruptSignals, loadStartupConfig } from "./first-run-setup.ts";
 import { createLineUi } from "./line-ui.ts";
-import { CliRenderer, terminalText } from "./render.ts";
+import { CliRenderer, errorMessage, terminalText } from "./render.ts";
 import { startTui } from "./tui.ts";
 
-interface CliOptions {
+export interface CliOptions {
 	readonly cwd?: string;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly input?: Readable;
@@ -67,10 +67,8 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 	};
 	function report(error: unknown) {
 		if (tui) return tui.report(error);
-		const message = error instanceof Error ? error.message : String(error);
-		writeError(`${redact(message)}\n`);
+		writeError(`${redact(errorMessage(error))}\n`);
 	}
-	const renderer = new CliRenderer((text) => write(redact(text)));
 	let starting = true;
 	try {
 		const args = startupArguments(argv);
@@ -81,6 +79,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		);
 		if (!config) return 130;
 		secret = config.model.apiKey;
+		const renderer = new CliRenderer((text) => write(redact(text)), secret);
 		const workspace = await createWorkspace(resolve(cwd, args.workspace ?? "."));
 		const workspaceRoot = await workspace.resolveDirectory();
 		const platform = process.platform;
@@ -123,9 +122,9 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		await validateModelOptions(modelOptions);
 		if (terminal && args.prompt === undefined && !args["no-tui"]) {
 			try {
-				tui = await startTui(options.tuiTerminal ?? new ProcessTerminal(), workspaceRoot, redact);
+				tui = await startTui(options.tuiTerminal ?? new ProcessTerminal(), workspaceRoot, redact, secret);
 			} catch (error) {
-				report(`TUI 初始化失败，已切换到逐行模式。 ${error instanceof Error ? error.message : String(error)}`);
+				report(`TUI 初始化失败，已切换到逐行模式。 ${errorMessage(error)}`);
 			}
 		}
 		const store = new JsonlStore(stateRoot);
