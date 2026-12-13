@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { AgentEvent } from "../shared/events.ts";
 import type { Message, TokenUsage } from "../shared/messages.ts";
 import type { RunResult } from "../shared/runs.ts";
@@ -6,8 +7,10 @@ import type { SessionRecovery } from "../shared/sessions.ts";
 const tokenFormat = new Intl.NumberFormat("en-US");
 const percentFormat = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
 
-function terminalText(text: string): string {
-	return text.replace(/\p{Cc}/gu, (character) => (character === "\n" || character === "\t" ? character : ""));
+export function terminalText(text: string): string {
+	return stripVTControlCharacters(text).replace(/\p{Cc}/gu, (character) =>
+		character === "\n" || character === "\t" ? character : "",
+	);
 }
 
 export class CliRenderer {

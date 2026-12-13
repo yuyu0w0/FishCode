@@ -12,7 +12,12 @@ interface EventPayloads {
 	run_start: { readonly limits: RunLimits };
 	run_end: { readonly result: RunResult };
 	turn_start: { readonly turnIndex: number };
-	turn_end: { readonly turnIndex: number; readonly finishReason: ModelFinishReason | null };
+	turn_end: {
+		readonly turnIndex: number;
+		readonly finishReason: ModelFinishReason | null;
+		/** 已提交的助手正文，供未收到流式增量的界面展示。 */
+		readonly content?: string;
+	};
 	model_delta: {
 		readonly requestId: string;
 		readonly attemptId: string;

@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import type { Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { ProcessTerminal, type Terminal } from "@earendil-works/pi-tui";
 import { AgentLoop } from "../agent/agent-loop.ts";
 import { buildSystemPrompt } from "../agent/system-prompt.ts";
 import { resolveStateRoot } from "../config/load-config.ts";
@@ -23,7 +24,8 @@ import { createBuiltinToolRegistry } from "../tools/index.ts";
 import { startupArguments } from "./arguments.ts";
 import { type InterruptSignals, loadStartupConfig } from "./first-run-setup.ts";
 import { createLineUi } from "./line-ui.ts";
-import { CliRenderer } from "./render.ts";
+import { CliRenderer, terminalText } from "./render.ts";
+import { startTui } from "./tui.ts";
 
 interface CliOptions {
 	readonly cwd?: string;
@@ -32,7 +34,8 @@ interface CliOptions {
 	readonly write?: (text: string) => void;
 	readonly writeError?: (text: string) => void;
 	readonly signals?: InterruptSignals;
-	readonly terminal?: boolean;
+	readonly terminal?: boolean | { readonly stdin: boolean; readonly stdout: boolean };
+	readonly tuiTerminal?: Terminal;
 	readonly model?: ModelClient;
 }
 
@@ -43,8 +46,9 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		input = process.stdin,
 		signals = process,
 		model,
-		terminal = Boolean(process.stdin.isTTY && process.stdout.isTTY),
+		terminal: tty = { stdin: process.stdin.isTTY, stdout: process.stdout.isTTY },
 	} = options;
+	const terminal = typeof tty === "boolean" ? tty : Boolean(tty.stdin && tty.stdout);
 	const write =
 		options.write ??
 		((text) => {
@@ -55,9 +59,14 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		((text) => {
 			process.stderr.write(text);
 		});
-	let secret: string | undefined;
-	const redact = (text: string) => (secret ? text.replaceAll(secret, "[已隐藏]") : text);
+	let secret = env.DEEPSEEK_API_KEY?.trim();
+	let tui: Awaited<ReturnType<typeof startTui>> | undefined;
+	const redact = (text: string) => {
+		const safe = terminalText(text);
+		return secret ? safe.replaceAll(secret, "[已隐藏]") : safe;
+	};
 	function report(error: unknown) {
+		if (tui) return tui.report(error);
 		const message = error instanceof Error ? error.message : String(error);
 		writeError(`${redact(message)}\n`);
 	}
@@ -112,6 +121,13 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		const validateModelOptions = (options: ModelOptions) =>
 			context.preview(startupSnapshot, { ...options, tools: modelTools }, new AbortController().signal);
 		await validateModelOptions(modelOptions);
+		if (terminal && args.prompt === undefined && !args["no-tui"]) {
+			try {
+				tui = await startTui(options.tuiTerminal ?? new ProcessTerminal(), workspaceRoot, redact);
+			} catch (error) {
+				report(`TUI 初始化失败，已切换到逐行模式。 ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
 		const store = new JsonlStore(stateRoot);
 		const history = new SessionManager(store);
 		const loop = new AgentLoop({
@@ -124,7 +140,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			limits: config.run,
 			maxToolConcurrency: config.tools.maxConcurrency,
 			executeBatch,
-			events: renderer,
+			events: tui?.events ?? renderer,
 			waitForEvents: true,
 			clock: {
 				nowMs: () => performance.now(),
@@ -135,15 +151,18 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			},
 		});
 		let closeInput = () => {};
-		const controller = new InteractionController({
-			ui: createLineUi({
+		const ui =
+			tui?.ui ??
+			createLineUi({
 				renderer,
 				prompt: () => {
 					if (terminal) write("FishCode> ");
 				},
 				report,
 				close: () => closeInput(),
-			}),
+			});
+		const controller = new InteractionController({
+			ui,
 			loop,
 			store,
 			history,
@@ -190,33 +209,38 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			}
 		}
 
-		const readline = createInterface({
-			input,
-			crlfDelay: Number.POSITIVE_INFINITY,
-			terminal,
-			...(terminal ? { output: process.stdout } : {}),
-		});
-		closeInput = () => readline.close();
-		readline.on("line", (line) => {
-			void controller.submit(line);
-		});
-		readline.on("SIGINT", () => controller.interrupt());
 		const interrupt = () => controller.interrupt();
 		signals.on("SIGINT", interrupt);
 		try {
 			if (startupSessions.length) controller.startSessionSelection(startupSessions);
-			else if (terminal) write("FishCode> ");
-			await new Promise<void>((done) => readline.once("close", done));
+			else ui.show({ kind: "ready" });
+			if (tui) await tui.read(controller);
+			else {
+				const readline = createInterface({
+					input,
+					crlfDelay: Number.POSITIVE_INFINITY,
+					terminal,
+					...(terminal && !options.write ? { output: process.stdout } : {}),
+				});
+				closeInput = () => readline.close();
+				readline.on("line", (line) => {
+					void controller.submit(line);
+				});
+				readline.on("SIGINT", interrupt);
+				await new Promise<void>((done) => readline.once("close", done));
+			}
 			return await controller.settle();
 		} finally {
 			signals.off("SIGINT", interrupt);
-			readline.close();
+			closeInput();
 		}
 	} catch (error) {
 		report(error);
 		return starting || (typeof error === "object" && error !== null && "code" in error && error.code === "config_error")
 			? 2
 			: 1;
+	} finally {
+		tui?.stop();
 	}
 }
 

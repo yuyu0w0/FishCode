@@ -40,6 +40,7 @@ export type InteractionOutput =
 			readonly estimatedInputTokens: number;
 			readonly inputBudgetTokens: number;
 	  }
+	| { readonly kind: "run_started"; readonly prompt: string }
 	| { readonly kind: "run_finished"; readonly result: RunResult }
 	| { readonly kind: "drafts_pending"; readonly count: number }
 	| { readonly kind: "error"; readonly error: unknown }
@@ -225,6 +226,7 @@ export class InteractionController {
 	}
 
 	private async run(prompt: string, continuation?: AgentRunInput["continuation"]): Promise<RunResult> {
+		this.show({ kind: "run_started", prompt });
 		const result = await this.deps.loop.run({
 			sessionId: this.currentSessionId,
 			workspaceRoot: this.deps.workspaceRoot,

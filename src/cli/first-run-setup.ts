@@ -6,6 +6,7 @@ import { createInterface } from "node:readline/promises";
 import type { Readable } from "node:stream";
 import type { ConfigEnvironment } from "../config/defaults.ts";
 import { loadConfig, MissingApiKeyError } from "../config/load-config.ts";
+import { terminalText } from "./render.ts";
 
 export interface InterruptSignals {
 	on(event: "SIGINT", listener: () => void): void;
@@ -39,7 +40,7 @@ async function readSetup(terminal: SetupTerminal, env: ConfigEnvironment, dotenv
 	};
 	input.on("keypress", echoMask);
 	try {
-		write(`FishCode 首次配置。按 Ctrl+C 取消。配置将明文保存到 ${dotenvPath}\n`);
+		write(`FishCode 首次配置。按 Ctrl+C 取消。配置将明文保存到 ${terminalText(dotenvPath)}\n`);
 		write("请输入 DeepSeek API Key（以 * 显示）：");
 		const key = (await reader.question("", { signal })).trim();
 		input.off("keypress", echoMask);
@@ -77,7 +78,7 @@ export async function loadStartupConfig(env: ConfigEnvironment, terminal?: Setup
 		await writeFile(pending, contents, { flag: "wx", mode: 0o600 });
 		// 先写入完整内容，再排他地发布 .env，保留同时启动的另一进程已写好的配置。
 		await link(pending, dotenvPath);
-		terminal.write(`已保存 FishCode 配置 ${dotenvPath}\n`);
+		terminal.write(`已保存 FishCode 配置 ${terminalText(dotenvPath)}\n`);
 	} catch (error) {
 		if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
 	} finally {
