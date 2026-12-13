@@ -903,3 +903,31 @@ it.each(["/cancel", "Ctrl+C", "/exit"])(
 	},
 	15000,
 );
+
+it("未知命令和空行只提示或忽略，不请求模型也不创建运行", async () => {
+	const model = new ScriptedModel([]);
+	const cli = launch([], model);
+	try {
+		cli.input.write("/unknown\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("未知命令 /unknown，输入 /help 查看用法"));
+		cli.input.write("   \n");
+		cli.input.write("/help\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("FishCode 交互命令"));
+	} finally {
+		cli.input.end();
+	}
+	expect(await cli.result).toBe(0);
+	expect(model.requests).toHaveLength(0);
+	expect(cli.output()).not.toContain("任务结束");
+});
+
+it("--session 指向另一个工作区的会话时返回 2，不请求模型", async () => {
+	const other = join(root, "other");
+	await mkdir(other);
+	await seed("foreign-session", [], other);
+	const model = new ScriptedModel([]);
+	const cli = launch(["--session", "foreign-session"], model);
+	expect(await cli.result).toBe(2);
+	expect(cli.output()).toContain("指定的会话属于另一个工作区");
+	expect(model.requests).toHaveLength(0);
+});

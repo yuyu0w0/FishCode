@@ -30,6 +30,7 @@
 | M6-J、M6-R、M6-C | 已实现，Windows 离线验收通过 | 2026-11-30 | 会话存储、恢复和 CLI 装配 |
 | 第 12.1 节确定性集成验收 | 编码闭环通过，部分验收待补 | 2026-12-01 | 522 项离线回归通过。待补压缩后重启续接的集成用例和离线原始证据导出 |
 | 第 12.2 节真实模型效果验收 | 首个任务通过 | 2026-12-01 | DeepSeek CLI 完成 `sumPrices` 小缺陷修复，当前样本 1/1 |
+| M7-A 共用控制层跑通逐行 CLI | 已实现，待验收 | 2026-12-13 | 见下方 M7-A 记录；未提交 |
 
 ## F0：项目基础、配置与共享协议
 
@@ -458,6 +459,17 @@ Windows 全部离线回归 23 个文件、497 项通过；`npm run check` 通过
 - **真实 DeepSeek 首个样本通过 1/1。** 终端记录显示 FishCode 退出码为 `0`。核对临时项目的实际修改，`sum-prices.mjs` 对完整数组求和，新增回归测试检查输入不变，原测试与独立验收文件的哈希与夹具一致。独立复跑项目测试及验收各 3 项通过，两个进程的退出码均为 `0`。[终端结果](test/fixtures/coding-loop/result.md) · [独立验收](test/fixtures/coding-loop/acceptance/verify.mjs)
 - **真实 Run 记录。** `run_end` 显示 `model_stop`，6 次模型请求，6 次工具调用及结果按 ID 配对。耗时 8.66 秒，输入 14,451 token，输出 715 token，共 15,166 token。输入缓存命中 11,264 token，未命中 3,187 token。日志仅有初始用户任务。Bash 原始日志显示内部 `node --test` 返回 `EXIT=0`。原始 JSONL 和 Bash 日志位于 [终端结果](test/fixtures/coding-loop/result.md) 所示的临时目录。
 - **待验收。** 离线原始证据导出、压缩后重启续接的集成用例，以及更大范围的真实模型任务。模型及端点的具体值由启动配置确定，本次会话 JSONL 只提供运行和用量证据。
+
+
+## M7-A：共用交互控制层与逐行 CLI
+
+2026-12-13 在 fishcode-m7 分支实现 Issue #3，按 Issue 验收标准推进，不按 Plan.md。待用户验收，未提交。
+
+- **控制层。** 新增 src/interaction/controller.ts（InteractionController），统一处理命令分发、菜单选择、会话切换与工作区归属校验、运行启停与取消、补充、草稿、模型与推理强度偏好；只通过 InteractionUi 返回结构化输出，不读写终端（ADR-0001）。命令帮助、退出码和续接核查移到 src/interaction/commands.ts，启动参数解析移到 src/cli/arguments.ts。
+- **逐行界面。** src/cli/line-ui.ts 把结构化输出渲染为原有文本；src/cli/main.ts 只负责装配、readline 与信号。单次 --prompt 直接调用任务循环，沿用文本输出和退出码。
+- **测试。** 以 runCli 为入口，原有 38 项 CLI 用例全部通过；新增 2 项：未知命令与空行、--session 指向另一工作区返回 2。全量离线回归 26 个文件 549 项通过，tsc 通过。
+- **npm run check。** 失败项均为本次之前已存在、与 M7-A 无关：.sandcastle/main.ts 与 test/fixtures/coding-loop 下 3 个 .mjs 的格式问题。src 与 test/cli 的 biome 检查通过。
+- **待办。** 代码评审结果见对话；未提交、未推送、未关闭 Issue。
 
 ## 计划修订记录
 

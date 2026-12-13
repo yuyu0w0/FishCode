@@ -1,4 +1,3 @@
-import { parseArgs } from "node:util";
 import type { AgentRunInput } from "../agent/agent-loop.ts";
 import { DEEPSEEK_MODELS, REASONING_EFFORTS } from "../config/defaults.ts";
 import type { Workspace } from "../platform/workspace.ts";
@@ -19,22 +18,6 @@ export const COMMAND_HELP = [
 	["/cancel", "取消当前任务或菜单选择。启动时取消会话选择会退出。"],
 	["/exit", "退出 FishCode。有运行中的任务时，先取消并等待收尾。"],
 ] as const;
-
-export function startupArguments(args: readonly string[]) {
-	const { values, tokens } = parseArgs({
-		args: [...args],
-		options: { workspace: { type: "string" }, session: { type: "string" }, prompt: { type: "string" } },
-		tokens: true,
-	});
-	const seen = new Set<string>();
-	for (const token of tokens) {
-		if (token.kind !== "option") continue;
-		if (seen.has(token.name) || !token.value?.trim())
-			throw new Error(`--${token.name} 必须提供一个非空值且只能指定一次`);
-		seen.add(token.name);
-	}
-	return values;
-}
 
 export function exitCode(result: RunResult): number {
 	switch (result.stopReason) {
