@@ -79,12 +79,13 @@ class AssistantReply implements Component {
 	}
 
 	finish(committed?: string, reasoning?: string) {
-		const suffix = this.stream.flush();
-		this.content = committed?.startsWith(this.content) ? committed : this.content + suffix;
+		// 增量可能遗漏或分段不完整。以成功保存的原文为准，失败时保留已收到的部分。
+		this.content = committed ?? this.content + this.stream.flush();
 		this.body.setText(this.content);
-		this.reasoning += this.reasoningStream.flush();
-		if (reasoning?.startsWith(this.reasoning)) this.reasoning = reasoning;
-		this.details.setText(muted(this.reasoning));
+		if (reasoning !== undefined) {
+			this.reasoning = reasoning;
+			this.details.setText(muted(reasoning));
+		}
 	}
 
 	invalidate() {
@@ -112,7 +113,7 @@ class AssistantReply implements Component {
 
 /** 同一时刻只有一个活动运行。每轮内按请求和尝试分别维护消息，旧轮次只保留展示组件。 */
 export class Conversation extends Container {
-	readonly thinking = { enabled: false, expanded: false };
+	private readonly thinking = { enabled: false, expanded: false };
 	private readonly secret: string;
 	private readonly redact: (text: string) => string;
 	private sessionId = "";
@@ -128,10 +129,19 @@ export class Conversation extends Container {
 
 	open(sessionId: string) {
 		this.clear();
+		if (this.sessionId !== sessionId) this.thinking.expanded = false;
 		this.sessionId = sessionId;
 		this.runId = undefined;
 		this.replies.clear();
 		this.latest.clear();
+	}
+
+	setThinkingEnabled(enabled: boolean) {
+		this.thinking.enabled = enabled;
+	}
+
+	toggleThinking() {
+		if (this.thinking.enabled) this.thinking.expanded = !this.thinking.expanded;
 	}
 
 	private addReply() {
@@ -149,14 +159,15 @@ export class Conversation extends Container {
 		}
 	}
 
-	accept(event: AgentEvent) {
-		if (event.sessionId !== this.sessionId) return;
+	/** 返回 false 时交给逐行渲染器处理工具、补充和运行状态。 */
+	accept(event: AgentEvent): boolean {
+		if (event.sessionId !== this.sessionId) return true;
 		if (event.type === "run_start") this.runId = event.runId;
-		if (event.runId !== this.runId) return;
+		if (event.runId !== this.runId) return true;
 		const time = Date.parse(event.timestamp);
 		if (event.type === "model_delta" || event.type === "model_end") {
 			const { requestId, attemptId, purpose } = event.payload;
-			if (purpose === "summary") return;
+			if (purpose === "summary") return true;
 			const key = JSON.stringify([requestId, attemptId]);
 			let reply = this.replies.get(key);
 			if (event.type === "model_end" || event.payload.channel !== "reasoningContent") reply?.endThinking(time);
@@ -165,11 +176,11 @@ export class Conversation extends Container {
 				if (event.payload.finishReason === "stop" || event.payload.finishReason === "tool_calls") {
 					if (reply) this.latest.set(requestId, reply);
 					else this.latest.delete(requestId);
-				}
-				return;
+				} else if (this.latest.get(requestId) === reply) this.latest.delete(requestId);
+				return true;
 			}
-			if (event.payload.channel === "argumentsJson") return;
-			if (event.payload.channel === "reasoningContent" && !this.thinking.enabled) return;
+			if (event.payload.channel === "argumentsJson") return true;
+			if (event.payload.channel === "reasoningContent" && !this.thinking.enabled) return true;
 			if (!reply) {
 				reply = this.addReply();
 				this.replies.set(key, reply);
@@ -189,6 +200,10 @@ export class Conversation extends Container {
 				(last ?? this.addReply()).finish(content && this.redact(content), reasoning && this.redact(reasoning));
 			this.replies.clear();
 			this.latest.clear();
-		} else if (event.type === "run_end") this.runId = undefined;
+		} else {
+			if (event.type === "run_end") this.runId = undefined;
+			return false;
+		}
+		return true;
 	}
 }

@@ -141,9 +141,10 @@ export class InteractionController {
 		this.show({ kind: "session_created", sessionId: id });
 	}
 
-	/** 启动时在多个旧会话中选择，或新建。 */
-	startSessionSelection(sessions: SessionList) {
-		this.showSessionSelection(sessions, true);
+	/** 启动时选择会话，已打开或新建会话则直接就绪。 */
+	startInteraction(sessions: SessionList) {
+		if (sessions.length) this.showSessionSelection(sessions, true);
+		else this.ready();
 	}
 
 	/** 取消当前运行。 */

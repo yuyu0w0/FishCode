@@ -196,7 +196,8 @@ it("首次配置释放输入后启动 TUI，编辑区和分段回答都过滤密
 					payload: { requestId: request.requestId, attemptId: "a", channel: "content", text },
 				});
 			}
-			return answer;
+			await vi.waitFor(() => expect(screen.text).toContain("回答 [已隐藏]完毕"));
+			return { ...answer, message: { ...answer.message, content: `回答 ${key}\u001b[2J完毕` } };
 		},
 	]);
 	const cli = launch([], model, { DEEPSEEK_API_KEY: undefined }, { tuiTerminal: screen });
@@ -211,7 +212,7 @@ it("首次配置释放输入后启动 TUI，编辑区和分段回答都过滤密
 		screen.key(`\u001b[200~测试 ${key}\u001b[2J\u001b[201~`);
 		await vi.waitFor(() => expect(screen.text).toContain("测试 [已隐藏]"));
 		screen.send("\r");
-		await vi.waitFor(() => expect(screen.text).toContain("任务结束"));
+		await vi.waitFor(() => expect(screen.text).toContain("任务结束 model_stop"));
 		expect(screen.text).toContain("回答 [已隐藏]");
 		expect(screen.text).toContain("完毕");
 		expect(screen.output).not.toContain("\u001b[2J");

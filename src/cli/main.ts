@@ -211,8 +211,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 		const interrupt = () => controller.interrupt();
 		signals.on("SIGINT", interrupt);
 		try {
-			if (startupSessions.length) controller.startSessionSelection(startupSessions);
-			else ui.show({ kind: "ready", thinkingEnabled: modelOptions.thinking !== "disabled" });
+			controller.startInteraction(startupSessions);
 			if (tui) await tui.read(controller);
 			else {
 				const readline = createInterface({

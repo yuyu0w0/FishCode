@@ -97,7 +97,7 @@ it("会话读取在运行开始前失败时，单独的返回结果也展示一�
 	}
 });
 
-it("重开会话可展开已保存的思考，不推算耗时，切换会话清空上一段展示", async () => {
+it("恢复会话可展开已保存的思考，不推算耗时，切换会话重置展示状态", async () => {
 	const store = new JsonlStore(join(root, "state"));
 	const workspaceRoot = await realpath(root);
 	const now = new Date().toISOString();
@@ -113,7 +113,7 @@ it("重开会话可展开已保存的思考，不推算耗时，切换会话清�
 	} finally {
 		await first.exit();
 	}
-	const cli = await launch([() => answer("另一答")], ["--session", "old"]);
+	const cli = await launch([() => answer("另一答", "另一个会话的思考")], ["--session", "old"]);
 	try {
 		await cli.visible("FishCode：原答");
 		expect(cli.screen.text).not.toMatch(/历史思考|思考\s+\d|思考中/);
@@ -125,18 +125,31 @@ it("重开会话可展开已保存的思考，不推算耗时，切换会话清�
 		await cli.visible("已打开会话 other");
 		cli.screen.send("新问题\r");
 		await cli.visible("另一答");
-		expect(cli.screen.text).not.toMatch(/原答|历史思考|Ctrl\+T/);
+		expect(cli.screen.text).not.toMatch(/原答|历史思考|另一个会话的思考/);
+		expect(cli.screen.text).toContain("Ctrl+T 展开");
+		cli.screen.key("\u0014");
+		await cli.visible("另一个会话的思考");
+		cli.screen.send("/resume\r");
+		await cli.visible("等待选择");
+		cli.screen.send("old\r");
+		await cli.visible("FishCode：原答");
+		expect(cli.screen.text).not.toMatch(/历史思考|另一答/);
 		expect(cli.model.requests[0]?.messages.map((m) => m.content)).not.toContain("**原答**");
 	} finally {
 		await cli.exit();
 	}
 });
 
-it("思考默认折叠，Ctrl+T 全局展开，关闭思考后隐藏，编辑区仍可用", async () => {
+function pauseStream() {
 	let finish = () => {};
 	const wait = new Promise<void>((resolve) => {
 		finish = resolve;
 	});
+	return { finish, wait };
+}
+
+it("思考默认折叠，Ctrl+T 全局展开，关闭思考后隐藏，编辑区仍可用", async () => {
+	const { finish, wait } = pauseStream();
 	const cli = await launch([
 		async ({ requestId }, options) => {
 			const ids = { requestId, attemptId: "first" };
@@ -186,7 +199,33 @@ it("思考默认折叠，Ctrl+T 全局展开，关闭思考后隐藏，编辑区
 	}
 });
 
-it("成功的尝试只发结束事件时，完整回复不落在上次尝试中", async () => {
+it("遗漏中间增量时以已保存的完整正文和思考为准", async () => {
+	const cli = await launch([
+		async ({ requestId }, options) => {
+			for (const channel of ["reasoningContent", "content"] as const) {
+				for (const text of ["开头", "结尾"]) {
+					await options.onEvent?.({ type: "model_delta", payload: { requestId, attemptId: "a", channel, text } });
+				}
+			}
+			return answer("开头**正文**结尾", "开头思路结尾");
+		},
+	]);
+	try {
+		cli.screen.send("回答\r");
+		await cli.visible("任务结束 model_stop");
+		expect(cli.screen.text).toContain("FishCode：开头正文结尾");
+		cli.screen.key("\u0014");
+		await cli.visible("开头思路结尾");
+		expect(cli.screen.text).not.toContain("开头结尾");
+	} finally {
+		await cli.exit();
+	}
+});
+
+it.each([
+	{ attemptId: "a", finishReason: "aborted" },
+	{ attemptId: "b", finishReason: "stop" },
+] as const)("只收到尝试 $attemptId 的结束事件时，完整回复不落在上次尝试中", async ({ attemptId, finishReason }) => {
 	const cli = await launch([
 		async ({ requestId }, options) => {
 			await options.onEvent?.({
@@ -196,7 +235,13 @@ it("成功的尝试只发结束事件时，完整回复不落在上次尝试中"
 			const response = answer("完整回答");
 			await options.onEvent?.({
 				type: "model_end",
-				payload: { requestId, attemptId: "b", purpose: "agent", finishReason: "stop", usage: response.usage },
+				payload: {
+					requestId,
+					attemptId,
+					purpose: "agent",
+					finishReason,
+					usage: response.usage,
+				},
 			});
 			return response;
 		},
@@ -250,10 +295,7 @@ it("同一请求的不同尝试和交错请求分别更新，忽略摘要和工�
 });
 
 it("分段 Markdown 更新同一条回答，编辑中的中文和光标位置不变", async () => {
-	let finish = () => {};
-	const wait = new Promise<void>((resolve) => {
-		finish = resolve;
-	});
+	const { finish, wait } = pauseStream();
 	const cli = await launch([
 		async (request, options) => {
 			const parts = ["**结论**\n\n```ts\nconst x", " = 42;\n```\n\n已完成"];

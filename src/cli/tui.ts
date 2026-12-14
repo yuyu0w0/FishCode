@@ -90,7 +90,7 @@ export async function startTui(
 	const notices = createLineUi({ renderer, prompt: ready, report, close });
 	const ui: InteractionUi = {
 		show(output) {
-			if (output.kind === "ready") conversation.thinking.enabled = output.thinkingEnabled;
+			if (output.kind === "ready") conversation.setThinkingEnabled(output.thinkingEnabled);
 			if (output.kind === "run_started") {
 				status.setText("运行中 · /cancel 取消");
 				line(`你：${output.prompt}`);
@@ -111,9 +111,7 @@ export async function startTui(
 	};
 	const events: EventSink = {
 		async publish(event) {
-			conversation.accept(event);
-			if (event.type === "model_delta" || event.type === "model_end" || event.type === "turn_end")
-				screen.requestRender();
+			if (conversation.accept(event)) screen.requestRender();
 			else await renderer.publish(event);
 		},
 	};
@@ -132,8 +130,7 @@ export async function startTui(
 			screen.addInputListener((data) => {
 				if (isKeyRelease(data)) return;
 				if (matchesKey(data, DEFAULT_APP_KEYBINDINGS.toggleThinking)) {
-					const { thinking } = conversation;
-					if (thinking.enabled) thinking.expanded = !thinking.expanded;
+					conversation.toggleThinking();
 					screen.requestRender();
 					return { consume: true };
 				}
