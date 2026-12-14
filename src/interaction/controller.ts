@@ -40,6 +40,7 @@ export type InteractionOutput =
 			readonly estimatedInputTokens: number;
 			readonly inputBudgetTokens: number;
 	  }
+	| { readonly kind: "user_input"; readonly text: string }
 	| { readonly kind: "run_started"; readonly prompt: string }
 	| { readonly kind: "run_finished"; readonly result: RunResult }
 	| { readonly kind: "drafts_pending"; readonly count: number }
@@ -103,6 +104,10 @@ export class InteractionController {
 
 	get sessionId(): string {
 		return this.currentSessionId;
+	}
+
+	get running(): boolean {
+		return this.active !== null;
 	}
 
 	private show(output: InteractionOutput) {
@@ -439,6 +444,7 @@ export class InteractionController {
 			this.ready();
 			return;
 		}
+		this.show({ kind: "user_input", text: line });
 		if (!this.active) {
 			this.startRun(line);
 			return;

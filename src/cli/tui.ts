@@ -3,23 +3,22 @@ import { promisify } from "node:util";
 import {
 	getKeybindings,
 	getTerminalColorMode,
-	Input,
 	isKeyRelease,
 	matchesKey,
 	styleText,
 	type Terminal,
 	Text,
 	TuiMainScreen,
-	truncateToWidth,
 } from "@earendil-works/pi-tui";
 import manifest from "../../package.json" with { type: "json" };
 import type { InteractionController, InteractionUi } from "../interaction/controller.ts";
 import type { EventSink } from "../shared/events.ts";
 import { Conversation } from "./assistant-reply.ts";
 import { createLineUi } from "./line-ui.ts";
+import { PromptEditor } from "./prompt-editor.ts";
 import { CliRenderer, errorMessage } from "./render.ts";
 
-const DEFAULT_APP_KEYBINDINGS = { toggleThinking: "ctrl+t" } as const;
+const DEFAULT_APP_KEYBINDINGS = { toggleThinking: "ctrl+t", exitEmpty: "ctrl+d" } as const;
 
 export async function startTui(
 	terminal: Terminal,
@@ -44,15 +43,7 @@ export async function startTui(
 	const screen = new TuiMainScreen(terminal, true);
 	const conversation = new Conversation(secret, redact);
 	const status = new Text("正在启动", 0, 0);
-	// 粘贴内容可能包含控制序列。先处理完整输入，避免光标或横向滚动拆开密钥。
-	class PromptInput extends Input {
-		override render(width: number) {
-			const value = this.getValue();
-			const safe = redact(value);
-			return safe === value ? super.render(width) : [truncateToWidth(`› ${safe}`, width)];
-		}
-	}
-	const editor = new PromptInput({ prompt: "› " });
+	const editor = new PromptEditor(screen, redact);
 	let close = () => {};
 	const closed = new Promise<void>((resolve) => {
 		close = resolve;
@@ -90,13 +81,20 @@ export async function startTui(
 	const notices = createLineUi({ renderer, prompt: ready, report, close });
 	const ui: InteractionUi = {
 		show(output) {
+			if (output.kind === "user_input") {
+				editor.remember(output.text);
+				return;
+			}
 			if (output.kind === "ready") conversation.setThinkingEnabled(output.thinkingEnabled);
 			if (output.kind === "run_started") {
 				status.setText("运行中 · /cancel 取消");
 				line(`你：${output.prompt}`);
 				return;
 			}
-			if (output.kind === "session_opened" || output.kind === "session_created") conversation.open(output.sessionId);
+			if (output.kind === "session_opened" || output.kind === "session_created") {
+				conversation.open(output.sessionId);
+				editor.open(output.sessionId);
+			}
 			if (output.kind === "session_opened") {
 				notices.show({ ...output, messages: null });
 				if (output.messages) conversation.transcript(output.messages);
@@ -121,21 +119,33 @@ export async function startTui(
 		report,
 		read(controller: InteractionController) {
 			editor.onSubmit = (value) => {
-				editor.setValue("");
 				void controller.submit(value);
 			};
 			editor.onEscape = () => {
 				if (selecting) void controller.submit("/cancel");
 			};
+			let cleared = false;
 			screen.addInputListener((data) => {
-				if (isKeyRelease(data)) return;
+				if (isKeyRelease(data) || editor.pasting) return;
+				const interrupt = getKeybindings().matches(data, "tui.input.copy");
+				if (!interrupt) cleared = false;
 				if (matchesKey(data, DEFAULT_APP_KEYBINDINGS.toggleThinking)) {
 					conversation.toggleThinking();
 					screen.requestRender();
 					return { consume: true };
 				}
-				if (!getKeybindings().matches(data, "tui.input.copy")) return;
-				controller.interrupt();
+				if (editor.empty && matchesKey(data, DEFAULT_APP_KEYBINDINGS.exitEmpty)) {
+					void controller.submit("/exit");
+					return { consume: true };
+				}
+				if (!interrupt) return;
+				if (controller.running) controller.cancel();
+				else if (cleared) void controller.submit("/exit");
+				else {
+					editor.clear();
+					cleared = true;
+					screen.requestRender();
+				}
 				return { consume: true };
 			});
 			screen.setFocus(editor);
