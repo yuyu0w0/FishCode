@@ -41,7 +41,10 @@ export type InteractionOutput =
 			readonly inputBudgetTokens: number;
 	  }
 	| { readonly kind: "user_input"; readonly text: string }
-	| { readonly kind: "run_started"; readonly prompt: string }
+	| { readonly kind: "run_started"; readonly prompt: string; readonly steers: readonly SteerMessage[] }
+	| { readonly kind: "steer_received"; readonly steerId: string; readonly content: string }
+	| { readonly kind: "run_stopping"; readonly requested: boolean }
+	| { readonly kind: "drafts_changed"; readonly texts: readonly string[] }
 	| { readonly kind: "run_finished"; readonly result: RunResult }
 	| { readonly kind: "drafts_pending"; readonly count: number }
 	| { readonly kind: "error"; readonly error: unknown }
@@ -91,6 +94,8 @@ export class InteractionController {
 	private currentSessionId: string;
 	private modelOptions: ModelOptions;
 	private active: Promise<void> | null = null;
+	private finishingRunId: string | null = null;
+	private readonly sending = new Set<Draft>();
 	private selection: Selection | null = null;
 	private quitting = false;
 	private status = 0;
@@ -119,8 +124,18 @@ export class InteractionController {
 	}
 
 	private ready() {
-		if (!this.quitting && !this.active && !this.selection)
+		if (!this.quitting && !this.active && !this.selection) {
+			this.showDrafts();
 			this.show({ kind: "ready", thinkingEnabled: this.modelOptions.thinking !== "disabled" });
+		}
+	}
+
+	private showDrafts() {
+		const drafts = this.drafts.get(this.currentSessionId) ?? [];
+		this.show({
+			kind: "drafts_changed",
+			texts: drafts.filter((draft) => !this.sending.has(draft)).map((draft) => draft.content),
+		});
 	}
 
 	async openSession(id: string, { showHistory }: { showHistory: boolean }) {
@@ -156,9 +171,8 @@ export class InteractionController {
 	cancel() {
 		const { loop } = this.deps;
 		const state = loop.getRunState(this.currentSessionId);
-		if (!state) this.notice("当前没有运行中的任务");
-		else if (loop.cancel(this.currentSessionId, state.runId)) this.notice("正在取消任务，等待清理");
-		else this.notice("任务正在清理");
+		if (!state && !this.active) this.notice("当前没有运行中的任务");
+		else this.show({ kind: "run_stopping", requested: !!state && loop.cancel(this.currentSessionId, state.runId) });
 	}
 
 	/** 用户中断（如 Ctrl+C）：运行中取消，否则退出。 */
@@ -233,7 +247,7 @@ export class InteractionController {
 	}
 
 	private async run(prompt: string, continuation?: AgentRunInput["continuation"]): Promise<RunResult> {
-		this.show({ kind: "run_started", prompt });
+		this.show({ kind: "run_started", prompt, steers: continuation?.steers ?? [] });
 		const result = await this.deps.loop.run({
 			sessionId: this.currentSessionId,
 			workspaceRoot: this.deps.workspaceRoot,
@@ -241,21 +255,21 @@ export class InteractionController {
 			modelOptions: this.modelOptions,
 			...(continuation ? { continuation } : {}),
 		});
+		this.finishingRunId = result.runId;
 		this.show({ kind: "run_finished", result });
 		return result;
 	}
 
-	private startRun(
-		text: string,
-		continuation?: AgentRunInput["continuation"],
-		carriedDrafts: readonly SteerMessage[] = [],
-	) {
+	private startRun(text: string, continuation?: AgentRunInput["continuation"], carriedDrafts: readonly Draft[] = []) {
 		const id = this.currentSessionId;
 		const { store } = this.deps;
 		const resent = !continuation ? this.drafts.get(id)?.find((draft) => draft.content === text) : undefined;
+		if (resent) this.sending.add(resent);
+		for (const draft of carriedDrafts) this.sending.add(draft);
+		this.showDrafts();
 		this.active = this.run(text, continuation)
 			.then(async (result: RunResult) => {
-				if (carriedDrafts.length || resent) {
+				if (this.sending.size) {
 					// 按已保存的接收或应用记录清除草稿，失败前未保存的原文仍可重发。
 					const entries = await store.readEntries(id).catch(() => []);
 					const stored = new Set<string>();
@@ -276,9 +290,7 @@ export class InteractionController {
 					}
 					this.drafts.set(
 						id,
-						(this.drafts.get(id) ?? []).filter(
-							(steer) => (steer !== resent && !carriedDrafts.includes(steer)) || !stored.has(steer.steerId),
-						),
+						(this.drafts.get(id) ?? []).filter((steer) => !this.sending.has(steer) || !stored.has(steer.steerId)),
 					);
 				}
 				if (this.quitting && result.stopReason !== "cancelled") this.status = exitCode(result);
@@ -288,6 +300,8 @@ export class InteractionController {
 				this.show({ kind: "error", error });
 			})
 			.finally(() => {
+				this.sending.clear();
+				this.finishingRunId = null;
 				this.active = null;
 				const remaining = this.drafts.get(id) ?? [];
 				if (remaining.length && !this.quitting) this.show({ kind: "drafts_pending", count: remaining.length });
@@ -453,7 +467,7 @@ export class InteractionController {
 		const state = this.deps.loop.getRunState(sessionId);
 		const receipt = state && this.deps.loop.steer(sessionId, state.runId, line);
 		if (receipt?.accepted) {
-			this.notice("补充已接收，等待当前任务应用");
+			this.show({ kind: "steer_received", steerId: receipt.steerId, content: line });
 			return;
 		}
 		const pending = this.drafts.get(sessionId) ?? [];
@@ -461,9 +475,10 @@ export class InteractionController {
 			steerId: randomUUID(),
 			content: line,
 			receivedAt: new Date().toISOString(),
-			runId: state?.runId ?? null,
+			runId: state?.runId ?? this.finishingRunId,
 		});
 		this.drafts.set(sessionId, pending);
+		this.showDrafts();
 		this.notice("输入未提交，已保留为草稿");
 	}
 }

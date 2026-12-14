@@ -50,6 +50,12 @@ export function createLineUi({ renderer, prompt, report, close }: LineUiHooks): 
 					else renderer.contextEstimate(output.estimatedInputTokens, output.inputBudgetTokens);
 					renderer.contextRemaining(output.estimatedInputTokens, output.inputBudgetTokens);
 					break;
+				case "steer_received":
+					renderer.line("补充已接收，等待当前任务应用");
+					break;
+				case "run_stopping":
+					renderer.line(output.requested ? "正在取消任务，等待清理" : "任务正在清理");
+					break;
 				case "run_finished":
 					renderer.finish(output.result);
 					break;

@@ -1,10 +1,12 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runCli } from "../../src/cli/main.ts";
+import { SUMMARY_SECTIONS } from "../../src/context/summary-prompt.ts";
 import type { ModelResponse } from "../../src/model/types.ts";
+import { JsonlStore } from "../../src/session/jsonl-store.ts";
 import { type ModelStep, ScriptedModel } from "../helpers/scripted-model.ts";
 import { SimulatedTerminal } from "../helpers/simulated-terminal.ts";
 
@@ -43,9 +45,12 @@ async function launch(steps: ModelStep[] = [() => answer()]) {
 		input: new PassThrough(),
 		env: { FISHCODE_HOME: join(root, "state"), DEEPSEEK_API_KEY: "offline-key" },
 	});
-	const visible = (text: string) => vi.waitFor(() => expect(screen.text).toContain(text), { timeout: 3000 });
+	const visible = (text: string) => vi.waitFor(() => expect(screen.text).toContain(text), { timeout: 7000 });
 	await visible("空闲");
-	return { screen, model, visible, result };
+	const store = new JsonlStore(join(root, "state"));
+	const id = screen.text.match(/已创建会话 (\S+)/u)?.[1];
+	if (!id) throw new Error("未创建会话");
+	return { screen, model, visible, result, entries: () => store.readEntries(id), id };
 }
 
 it("多行粘贴可一次撤销，换行与缩进原样提交", async () => {
@@ -90,13 +95,10 @@ it("命令候选支持方向键、Tab、回车和 Esc，补全只改光标处的
 });
 
 it("上下键在多行边界浏览最近 100 条输入，去除相邻重复并恢复草稿及光标", async () => {
-	let resume = () => {};
-	const gate = new Promise<void>((done) => {
-		resume = done;
-	});
+	const gate = pause();
 	const { screen, model, visible, result } = await launch([
 		async () => {
-			await gate;
+			await gate.wait;
 			return answer();
 		},
 		() => answer("已合并"),
@@ -106,7 +108,7 @@ it("上下键在多行边界浏览最近 100 条输入，去除相邻重复并�
 	await vi.waitFor(() => expect(model.requests).toHaveLength(1));
 	for (let i = 1; i <= 101; i++) screen.send(`要求${i}\r`);
 	screen.send("要求101\r");
-	resume();
+	gate.release();
 	await visible("任务结束 model_stop");
 	screen.send("保留测试\n末行");
 	screen.key("\x1b[A");
@@ -138,3 +140,243 @@ it.each(["\x03\x03", "\x04"])("空闲时 Ctrl+C 清空，连续两次或空输�
 	expect(screen.active).toBe(false);
 	expect(model.requests).toHaveLength(0);
 });
+
+function pause() {
+	let release = () => {};
+	const wait = new Promise<void>((done) => {
+		release = done;
+	});
+	return { wait, release };
+}
+
+it("生成中立即显示待应用补充，按接收顺序提交，应用后只保留一次正文", async () => {
+	const gate = pause();
+	const { screen, model, result, visible, entries } = await launch([
+		async () => {
+			await gate.wait;
+			return answer("原答");
+		},
+		() => answer("最终回答"),
+	]);
+	try {
+		screen.send("原始任务\r");
+		await vi.waitFor(() => expect(model.requests).toHaveLength(1));
+		screen.send("先读代码\r保留测试\r正在编辑");
+		await visible("待应用：保留测试");
+		expect(screen.text).toMatch(/待应用：先读代码[\s\S]*待应用：保留测试[\s\S]*正在编辑/);
+		expect((await entries()).some((e) => e.type === "steer_queued")).toBe(false);
+		gate.release();
+		await visible("任务结束 model_stop");
+		expect(screen.text).not.toContain("待应用");
+		expect(screen.text.match(/先读代码|保留测试/g)).toEqual(["先读代码", "保留测试"]);
+		expect(screen.text).toContain("你：保留测试");
+		expect(screen.text).toContain("正在编辑");
+		expect(model.requests[1]?.messages.slice(-2).map((m) => m.content)).toEqual(["先读代码", "保留测试"]);
+		expect((await entries()).filter((e) => e.type === "steer_applied")).toHaveLength(2);
+	} finally {
+		gate.release();
+		screen.send("\x15/exit\r");
+		expect(await result).toBe(0);
+	}
+}, 12000);
+
+it.each(["\x03", "/cancel\r"])(
+	"取消 %j 后等收尾，保留新编辑和草稿，续接或重发各一次",
+	async (cancel) => {
+		const gate = pause();
+		const { screen, model, visible, result, entries } = await launch([
+			async () => {
+				await gate.wait;
+				return answer("已取消的回答");
+			},
+			() => answer("已处理"),
+		]);
+		try {
+			screen.send("原任务\r");
+			await vi.waitFor(() => expect(model.requests).toHaveLength(1));
+			screen.send("/resume\r/model\r/effort off\r");
+			await visible("请等待当前任务结束");
+			if (cancel === "\x03") {
+				screen.send("先接收\r");
+				await visible("待应用：先接收");
+			}
+			screen.send(cancel);
+			await visible("正在收尾");
+			screen.send("拒收内容\r新编辑");
+			await visible("未提交草稿：拒收内容");
+			expect(screen.text).not.toMatch(/空闲|等待选择|已关闭思考/);
+			expect(screen.text).toContain("新编辑");
+			expect(model.requests).toHaveLength(1);
+			gate.release();
+			await visible("空闲");
+			expect(screen.text).toContain("任务结束 cancelled");
+			expect(screen.text).toContain("新编辑");
+			expect((await entries()).at(-1)?.type).toBe("run_end");
+			if (cancel === "\x03") screen.send("\x15/continue\r");
+			else {
+				screen.key("\x1b[A");
+				screen.send("\r");
+			}
+			await visible("任务结束 model_stop");
+			await vi.waitFor(() => expect(screen.text).not.toContain("未提交草稿"));
+			const texts = model.requests[1]?.messages.map((m) => m.content);
+			if (cancel === "\x03") expect(texts?.slice(-2)).toEqual(["先接收", "拒收内容"]);
+			expect(texts?.filter((text) => text === "拒收内容")).toHaveLength(1);
+			expect(screen.text.match(/你：拒收内容/g)).toHaveLength(1);
+			expect(
+				(await entries()).filter((e) => e.type === "message_committed" && e.payload.message.content === "拒收内容"),
+			).toHaveLength(1);
+		} finally {
+			gate.release();
+			screen.send("\x15/exit\r");
+			expect(await result).toBe(0);
+		}
+	},
+	15000,
+);
+
+it("压缩期间接收补充，写入检查点后仅在下一次主请求应用", async () => {
+	await mkdir(join(root, "state"));
+	await writeFile(
+		join(root, "state", "settings.json"),
+		JSON.stringify({
+			model: { contextWindow: 16000, maxOutputTokens: 8000 },
+			context: { keepRecentTokens: 0 },
+		}),
+	);
+	const gate = pause();
+	const { screen, model, visible, result, entries } = await launch([
+		() => {
+			const first = answer("第一轮回答");
+			return { ...first, message: { ...first.message, reasoningContent: "长".repeat(13000) } };
+		},
+		async () => {
+			await gate.wait;
+			return answer(SUMMARY_SECTIONS.map(([title]) => `## ${title}\n无`).join("\n"));
+		},
+		() => answer("压缩后完成"),
+	]);
+	try {
+		screen.send("旧问题\r");
+		await visible("任务结束 model_stop");
+		screen.send("新问题\r");
+		await visible("正在压缩上下文");
+		screen.send("保留接口\r");
+		await visible("待应用：保留接口");
+		gate.release();
+		await visible("压缩后完成");
+		await visible("空闲");
+		expect(model.requests.map((r) => r.purpose)).toEqual(["agent", "summary", "agent"]);
+		expect(model.requests[2]?.messages.slice(-2).map((m) => m.content)).toEqual(["新问题", "保留接口"]);
+		expect(screen.text.match(/保留接口/g)).toHaveLength(1);
+		expect(
+			(await entries()).map((e) => e.type).filter((type) => type === "context_checkpoint" || type === "steer_applied"),
+		).toEqual(["context_checkpoint", "steer_applied"]);
+	} finally {
+		gate.release();
+		screen.send("/exit\r");
+		expect(await result).toBe(0);
+	}
+}, 18000);
+
+it.each(["正常结束", "/exit"])(
+	"可控 Bash 执行中补充，%s 后保留文件并保存运行结果",
+	async (action) => {
+		const { screen, model, result, visible, entries } = await launch([
+			() => {
+				const first = answer("开始检查");
+				const command = "printf done > edited.txt; while [ ! -f release ]; do sleep 0.05; done";
+				return {
+					...first,
+					finishReason: "tool_calls",
+					message: {
+						...first.message,
+						toolCalls: [
+							{ toolName: "bash", toolCallId: "wait", argumentsJson: JSON.stringify({ command, timeout: 12 }) },
+						],
+					},
+				};
+			},
+			() => answer("检查完成"),
+		]);
+		try {
+			screen.send("运行检查\r");
+			await vi.waitFor(async () => expect(await readFile(join(root, "edited.txt"), "utf8")).toBe("done"), {
+				timeout: 6000,
+			});
+			screen.send("保留文件\r");
+			await visible("待应用：保留文件");
+			if (action !== "/exit") {
+				await writeFile(join(root, "release"), "");
+				await visible("任务结束 model_stop");
+				expect(model.requests[1]?.messages.at(-1)?.content).toBe("保留文件");
+				expect(screen.text.match(/保留文件/g)).toHaveLength(1);
+			}
+		} finally {
+			screen.send("/exit\r");
+			expect(await result).toBe(0);
+		}
+		expect(screen.active).toBe(false);
+		expect(await readFile(join(root, "edited.txt"), "utf8")).toBe("done");
+		const saved = await entries();
+		expect(saved.at(-1)).toMatchObject({
+			type: "run_end",
+			payload: {
+				result: {
+					stopReason: action === "/exit" ? "cancelled" : "model_stop",
+					unappliedSteers: action === "/exit" ? [{ content: "保留文件" }] : [],
+				},
+			},
+		});
+		expect(saved.filter((e) => e.type === "steer_applied")).toHaveLength(action === "/exit" ? 0 : 1);
+	},
+	20000,
+);
+
+it("紧接补充的 Ctrl+C 仍按输入顺序处理，切换会话隔离草稿和历史", async () => {
+	const gate = pause();
+	const { screen, model, result, visible, id } = await launch([
+		async () => {
+			await gate.wait;
+			return answer();
+		},
+		() => answer("另一会话的回答"),
+	]);
+	const store = new JsonlStore(join(root, "state"));
+	const now = new Date().toISOString();
+	await store.create({
+		sessionId: "other",
+		schemaVersion: 1,
+		workspaceRoot: await realpath(root),
+		createdAt: now,
+		updatedAt: now,
+	});
+	try {
+		screen.send("原问题\r");
+		await vi.waitFor(() => expect(model.requests).toHaveLength(1));
+		screen.send("应接收\r\x03原会话草稿\r");
+		await visible("未提交草稿：原会话草稿");
+		expect(screen.text).toContain("待应用：应接收");
+		gate.release();
+		await visible("空闲");
+		screen.send("/resume\r");
+		await visible("等待选择");
+		screen.send("other\r");
+		await visible("已打开会话 other");
+		expect(screen.text).not.toContain("原会话草稿");
+		screen.key("\x1b[A");
+		screen.send("新问题\r");
+		await visible("任务结束 model_stop");
+		expect(model.requests[1]?.messages.at(-1)?.content).toBe("新问题");
+		screen.send("/resume\r");
+		await visible("等待选择");
+		screen.send(`${id}\r`);
+		await visible("未提交草稿：原会话草稿");
+		screen.key("\x1b[A");
+		await vi.waitFor(() => expect(screen.text.trimEnd().split("\n").at(-2)?.trim()).toBe("原会话草稿"));
+	} finally {
+		gate.release();
+		screen.send("\x15/exit\r");
+		expect(await result).toBe(0);
+	}
+}, 15000);

@@ -43,6 +43,9 @@ export async function startTui(
 	const screen = new TuiMainScreen(terminal, true);
 	const conversation = new Conversation(secret, redact);
 	const status = new Text("正在启动", 0, 0);
+	const pending = new Map<string, string>();
+	const waiting = new Text("", 0, 0);
+	const drafts = new Text("", 0, 0);
 	const editor = new PromptEditor(screen, redact);
 	let close = () => {};
 	const closed = new Promise<void>((resolve) => {
@@ -54,6 +57,8 @@ export async function startTui(
 	);
 	screen.addChild(conversation);
 	screen.addChild(status);
+	screen.addChild(waiting);
+	screen.addChild(drafts);
 	screen.addChild(editor);
 	// 首帧同步绘制，确保写入失败发生在创建会话和接收输入之前。
 	try {
@@ -72,6 +77,10 @@ export async function startTui(
 		line(errorMessage(error));
 	}
 	let selecting = false;
+	function refreshPending() {
+		waiting.setText(Array.from(pending.values(), (text) => `待应用：${redact(text)}`).join("\n"));
+		screen.requestRender();
+	}
 	function ready() {
 		selecting = false;
 		status.setText("空闲 · /help 帮助 · /exit 退出");
@@ -86,10 +95,35 @@ export async function startTui(
 				return;
 			}
 			if (output.kind === "ready") conversation.setThinkingEnabled(output.thinkingEnabled);
+			if (output.kind === "run_stopping") {
+				status.setText("正在收尾 · 等待工具清理与会话保存");
+				screen.requestRender();
+				return;
+			}
+			if (output.kind === "drafts_changed") {
+				const lines = output.texts.map((text) => `未提交草稿：${redact(text)}`);
+				if (lines.length) lines.push("任务结束后按 ↑ 调回重发，或用 /continue 续接对应任务");
+				drafts.setText(lines.join("\n"));
+				screen.requestRender();
+				return;
+			}
+			if (output.kind === "drafts_pending") return;
 			if (output.kind === "run_started") {
+				pending.clear();
+				for (const steer of output.steers) pending.set(steer.steerId, steer.content);
+				refreshPending();
 				status.setText("运行中 · /cancel 取消");
 				line(`你：${output.prompt}`);
 				return;
+			}
+			if (output.kind === "steer_received") {
+				pending.set(output.steerId, output.content);
+				refreshPending();
+				return;
+			}
+			if (output.kind === "run_finished") {
+				pending.clear();
+				refreshPending();
 			}
 			if (output.kind === "session_opened" || output.kind === "session_created") {
 				conversation.open(output.sessionId);
@@ -110,7 +144,15 @@ export async function startTui(
 	const events: EventSink = {
 		async publish(event) {
 			if (conversation.accept(event)) screen.requestRender();
-			else await renderer.publish(event);
+			else if (event.type === "steer_applied") {
+				const { steerId } = event.payload;
+				const text = pending.get(steerId);
+				if (text !== undefined) {
+					pending.delete(steerId);
+					line(`你：${text}`);
+					refreshPending();
+				}
+			} else if (event.type !== "steer_queued") await renderer.publish(event);
 		},
 	};
 	return {
@@ -118,8 +160,12 @@ export async function startTui(
 		events,
 		report,
 		read(controller: InteractionController) {
+			let submitting = 0;
 			editor.onSubmit = (value) => {
-				void controller.submit(value);
+				submitting++;
+				void controller.submit(value).finally(() => {
+					submitting--;
+				});
 			};
 			editor.onEscape = () => {
 				if (selecting) void controller.submit("/cancel");
@@ -139,7 +185,8 @@ export async function startTui(
 					return { consume: true };
 				}
 				if (!interrupt) return;
-				if (controller.running) controller.cancel();
+				// 取消也要排在同一批终端输入中已经提交的消息之后。
+				if (controller.running || submitting) void controller.submit("/cancel");
 				else if (cleared) void controller.submit("/exit");
 				else {
 					editor.clear();
