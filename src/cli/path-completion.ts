@@ -3,6 +3,9 @@ import { basename, join } from "node:path";
 import { type AutocompleteProvider, fuzzyFilter } from "@earendil-works/pi-tui";
 import ignore from "ignore";
 import { createWorkspace, type Workspace } from "../platform/workspace.ts";
+import { literalFilePath } from "../tools/path-reference.ts";
+
+export const MAX_PATH_CANDIDATES = 20;
 
 interface Rules {
 	base: string;
@@ -13,10 +16,17 @@ async function list(workspace: Workspace, base: string, inherited: Rules[], sign
 	const directory = await workspace.resolveDirectory(base || ".");
 	const entries = await readdir(directory, { withFileTypes: true });
 	const rules = [...inherited];
-	if (entries.some((entry) => entry.name === ".gitignore" && entry.isFile())) {
-		const patterns = await readFile(join(directory, ".gitignore"), { encoding: "utf8", signal });
-		rules.unshift({ base, matcher: ignore({ ignorecase: process.platform === "win32" }).add(patterns) });
+	const patterns: string[] = [];
+	if (!base && entries.some((entry) => entry.name === ".git" && entry.isDirectory())) {
+		// 本地排除文件优先级低于工作区内的 .gitignore，且不读取工作区外的 Git 元数据。
+		const exclude = await workspace.resolveFile(".git/info/exclude", "read").catch(() => null);
+		if (exclude) patterns.push(await readFile(exclude.path, { encoding: "utf8", signal }));
 	}
+	if (entries.some((entry) => entry.name === ".gitignore" && entry.isFile())) {
+		patterns.push(await readFile(join(directory, ".gitignore"), { encoding: "utf8", signal }));
+	}
+	if (patterns.length)
+		rules.unshift({ base, matcher: ignore({ ignorecase: process.platform === "win32" }).add(patterns.join("\n")) });
 	const paths: string[] = [];
 	for (const entry of entries) {
 		signal.throwIfAborted();
@@ -63,12 +73,12 @@ async function candidates(workspace: Workspace, query: string, recursive: boolea
 				}
 			}
 		}
-		return fuzzyFilter(results, fragment, (path) => basename(path)).slice(0, 20);
+		return fuzzyFilter(results, fragment, (path) => basename(path)).slice(0, MAX_PATH_CANDIDATES);
 	}
 	return current.paths
 		.filter((path) => path.slice(base.length).toLowerCase().startsWith(fragment))
 		.sort()
-		.slice(0, 20);
+		.slice(0, MAX_PATH_CANDIDATES);
 }
 
 export async function pathCompletion(root: string, redact: (text: string) => string): Promise<AutocompleteProvider> {
@@ -85,7 +95,7 @@ export async function pathCompletion(root: string, redact: (text: string) => str
 				return {
 					prefix,
 					items: paths.map((path) => {
-						const literal = path.startsWith("@") ? `./${path}` : path;
+						const literal = literalFilePath(path);
 						const value = /\s/u.test(path) ? `"${literal}"` : literal;
 						return { value: reference ? `@${value}` : value, label: redact(path) };
 					}),

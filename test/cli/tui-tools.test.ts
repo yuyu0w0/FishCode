@@ -2,7 +2,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { answer, launchTui } from "../helpers/tui-cli.ts";
+import { Conversation } from "../../src/cli/assistant-reply.ts";
+import { RUN_DEFAULTS } from "../../src/config/defaults.ts";
+import { answer, batch, launchTui } from "../helpers/tui-cli.ts";
 
 let root: string;
 beforeEach(async () => {
@@ -10,6 +12,76 @@ beforeEach(async () => {
 });
 afterEach(async () => {
 	await rm(root, { recursive: true, force: true });
+});
+
+it("乱序完成的 Read 保留启动顺序，详情开关同时影响现有和后续卡片", () => {
+	const conversation = new Conversation("offline-key", (text) => text);
+	conversation.open("s");
+	const common = { sessionId: "s", runId: "r", timestamp: new Date().toISOString() };
+	let seq = 0;
+	conversation.accept({ ...common, seq: ++seq, type: "run_start", payload: { limits: RUN_DEFAULTS } });
+	for (const path of ["first", "second"]) {
+		conversation.accept({
+			...common,
+			seq: ++seq,
+			type: "tool_start",
+			payload: { toolName: "read", toolCallId: path, path, offset: 2, limit: 10 },
+		});
+		if (path === "first") conversation.toggleTools();
+	}
+	expect(conversation.render(100).join("\n")).toContain("Read first · 从第 2 行，最多 10 行 · 执行中");
+	for (const path of ["second", "first"]) {
+		conversation.accept({
+			...common,
+			seq: ++seq,
+			type: "tool_end",
+			payload: {
+				result: {
+					toolName: "read",
+					toolCallId: path,
+					status: "success",
+					sideEffectStatus: "none",
+					error: null,
+					content: `${path}（第 2–7 行）\n2\n3\n4\n5\n6\n${path}-end`,
+					details: { path, startLine: 2, endLine: 7 },
+					startedAt: common.timestamp,
+					finishedAt: common.timestamp,
+				},
+			},
+		});
+	}
+	expect(conversation.render(100).join("\n")).toMatch(/Read first.*first-end.*Read second.*second-end/s);
+	conversation.toggleTools();
+	expect(conversation.render(100).join("\n")).not.toContain("-end");
+});
+
+it("写入取消后只展示实际创建的目录和文件，不将请求行数计为已写入", () => {
+	const conversation = new Conversation("offline-key", (text) => text);
+	conversation.open("s");
+	const common = { sessionId: "s", runId: "r", timestamp: new Date().toISOString() };
+	conversation.accept({ ...common, seq: 1, type: "run_start", payload: { limits: RUN_DEFAULTS } });
+	conversation.accept({
+		...common,
+		seq: 2,
+		type: "tool_end",
+		payload: {
+			result: {
+				toolCallId: "w",
+				toolName: "write",
+				status: "cancelled",
+				sideEffectStatus: "applied",
+				content: "写入已取消",
+				details: { path: "dir/file", operation: "create", parentsCreated: true, fileCreated: true, bytesWritten: null },
+				error: { code: "cancelled", message: "写入已取消", retryable: false, details: null },
+				startedAt: common.timestamp,
+				finishedAt: common.timestamp,
+			},
+		},
+	});
+	const text = conversation.render(100).join("\n");
+	expect(text).toContain("已创建父目录");
+	expect(text).toContain("已创建文件");
+	expect(text).not.toMatch(/\d+ 行|\d+ 字节/);
 });
 
 it("无输出命令和超限日志各自展示，默认只保留末尾，展开后能回看", async () => {
@@ -104,15 +176,6 @@ it("超出预算时只有结束事件，未启动的写入不显示为已创建"
 		await exit();
 	}
 });
-function batch(...calls: [string, object][]) {
-	const response = answer("");
-	const toolCalls = calls.map(([toolName, args], index) => ({
-		toolCallId: String(index),
-		toolName,
-		argumentsJson: JSON.stringify(args),
-	}));
-	return () => ({ ...response, finishReason: "tool_calls" as const, message: { ...response.message, toolCalls } });
-}
 
 it("并行读取后按实际结果展示范围、新建行数和编辑差异，跨运行复用标识不会覆盖旧卡片", async () => {
 	await writeFile(join(root, "one"), "skip\nfirst\nsecond\n");

@@ -1,4 +1,5 @@
 import { type Component, Text } from "@earendil-works/pi-tui";
+import type { ToolStart } from "../shared/events.ts";
 import type { ToolResult } from "../shared/tools.ts";
 
 const states = { success: "成功", error: "失败", cancelled: "已取消", not_started: "未启动", unknown: "结果未知" };
@@ -23,17 +24,16 @@ export class ToolCard implements Component {
 		this.redact = redact;
 	}
 
-	start(name: string, target?: string) {
-		this.tail = name === "bash";
-		const safe = target && this.redact(target);
-		this.target =
-			this.tail && safe
-				? safe
-						.trim()
-						.replace(/\s+/gu, " ")
-						.replace(/^(.{100}).+$/u, "$1…")
-				: safe;
-		this.label = title(name, this.target);
+	start({ toolName, command, path, offset = 1, limit }: ToolStart) {
+		this.tail = toolName === "bash";
+		this.target = command
+			? this.redact(command)
+					.trim()
+					.replace(/\s+/gu, " ")
+					.replace(/^(.{100}).+$/u, "$1…")
+			: path;
+		this.label = title(toolName, this.target);
+		if (toolName === "read") this.label += ` · 从第 ${offset} 行${limit ? `，最多 ${limit} 行` : ""}`;
 		this.header.setText(this.redact(`${this.label} · 执行中`));
 	}
 
@@ -56,10 +56,16 @@ export class ToolCard implements Component {
 			const { exitCode, durationMs, truncated, logPath, logComplete } = details;
 			if (typeof exitCode === "number") parts.push(`退出码 ${exitCode}`);
 			if (typeof durationMs === "number") parts.push(`耗时 ${Math.round(durationMs)} ms`);
-			if (result.error && result.error.message !== `Bash 退出码 ${exitCode}`) parts.push(result.error.message);
+			const exitFailure =
+				typeof exitCode === "number" && exitCode !== 0 && details.stopReason === null && logComplete === true;
+			if (result.error && !exitFailure) parts.push(result.error.message);
 			if (truncated) parts.push("输出已截断");
 			if (typeof logPath === "string") log = `\n${logComplete ? "完整日志" : "部分日志"}：${logPath}`;
 			body = details.output;
+		} else if (toolName === "write" && status !== "success" && details) {
+			if (details.parentsCreated === true) parts.push("已创建父目录");
+			if (details.fileCreated === true) parts.push("已创建文件");
+			if (typeof details.bytesWritten === "number") parts.push(`已写入 ${details.bytesWritten} 字节`);
 		} else if (status === "success" && details) {
 			if (toolName === "read") {
 				const { startLine, endLine } = details;

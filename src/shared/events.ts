@@ -7,6 +7,15 @@ import type { ToolResult } from "./tools.ts";
 export type RequestPurpose = "agent" | "summary";
 export type ModelDeltaChannel = "content" | "reasoningContent" | "argumentsJson";
 
+export interface ToolStart {
+	readonly toolCallId: string;
+	readonly toolName: string;
+	readonly path?: string;
+	readonly offset?: number;
+	readonly limit?: number;
+	readonly command?: string;
+}
+
 interface EventPayloads {
 	session_recovery: SessionRecovery;
 	run_start: { readonly limits: RunLimits };
@@ -41,7 +50,7 @@ interface EventPayloads {
 		readonly finishReason: ModelFinishReason | null;
 		readonly usage: TokenUsage;
 	};
-	tool_start: { readonly toolCallId: string; readonly toolName: string; readonly target?: string };
+	tool_start: ToolStart;
 	tool_update: { readonly toolCallId: string; readonly content: string };
 	tool_end: { readonly result: ToolResult };
 	steer_queued: { readonly steer: SteerMessage };

@@ -175,10 +175,9 @@ export class Conversation extends Container {
 		if (event.runId !== this.runId) return true;
 		const time = Date.parse(event.timestamp);
 		if (event.type === "tool_start") {
-			const { toolCallId, toolName, target } = event.payload;
 			const card = new ToolCard(this.tools, this.redact);
-			card.start(toolName, target);
-			this.activeTools.set(toolCallId, card);
+			card.start(event.payload);
+			this.activeTools.set(event.payload.toolCallId, card);
 			this.addChild(card);
 		} else if (event.type === "tool_update") {
 			this.activeTools.get(event.payload.toolCallId)?.preview(event.payload.content);

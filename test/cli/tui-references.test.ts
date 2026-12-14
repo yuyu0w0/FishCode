@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { RUN_DEFAULTS } from "../../src/config/defaults.ts";
 import { JsonlStore } from "../../src/session/jsonl-store.ts";
-import { answer, launchTui } from "../helpers/tui-cli.ts";
+import { answer, batch, launchTui } from "../helpers/tui-cli.ts";
 
 let root: string;
 beforeEach(async () => {
@@ -16,7 +16,7 @@ afterEach(async () => {
 	await rm(root, { recursive: true, force: true });
 });
 
-it.each([false, true])("中断会话续接先核查原调用所指文件，启用引用 %s", async (references) => {
+it.each([false, true])("续接中断任务前核查原调用所指文件，启用引用 %s", async (references) => {
 	const store = new JsonlStore(join(root, "state"));
 	const timestamp = new Date().toISOString();
 	const sessionId = "incomplete";
@@ -66,28 +66,22 @@ it.each([false, true])("中断会话续接先核查原调用所指文件，启�
 		const verified = model.requests[0]?.messages.at(-1)?.content;
 		expect(verified).toContain(references ? "plain-target" : "literal-target");
 		expect(verified).not.toContain(references ? "literal-target" : "plain-target");
+		if (!references) expect(verified).toContain('已读取文件 "./@name"');
 	} finally {
 		await exit();
 	}
 });
 
 it("模型按需读取同名引用，编辑与写入定位真实文件，Bash 参数保留 @", async () => {
-	const calls = [
-		["read", { path: "@name" }],
-		["read", { path: "./@name" }],
-		["edit", { path: "@./@name", edits: [{ oldText: "literal-target", newText: "edited" }] }],
-		["write", { path: '@"中文 文件"', content: "saved" }],
-		["read", { path: '@"中文 文件"' }],
-		["bash", { command: "printf '%s' @name" }],
-	] as const;
-	const toolCalls = calls.map(([toolName, args], i) => ({
-		toolCallId: String(i),
-		toolName,
-		argumentsJson: JSON.stringify(args),
-	}));
-	const response = answer("");
 	const { screen, model, visible, exit } = await launchTui(root, [
-		() => ({ ...response, finishReason: "tool_calls", message: { ...response.message, toolCalls } }),
+		batch(
+			["read", { path: "@name" }],
+			["read", { path: "./@name" }],
+			["edit", { path: "@./@name", edits: [{ oldText: "literal-target", newText: "edited" }] }],
+			["write", { path: '@"中文 文件"', content: "saved" }],
+			["read", { path: '@"中文 文件"' }],
+			["bash", { command: "printf '%s' @name" }],
+		),
 		() => answer(),
 	]);
 	try {

@@ -4,3 +4,8 @@ export function fileToolPath(input: string): string {
 	const path = input.slice(1);
 	return path.startsWith('"') && path.endsWith('"') ? path.slice(1, -1) : path;
 }
+
+/** 让补全结果和续接核查中的文件名可直接作为新调用的参数。 */
+export function literalFilePath(path: string): string {
+	return path.startsWith("@") ? `./${path}` : path;
+}

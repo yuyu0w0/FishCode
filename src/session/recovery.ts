@@ -73,6 +73,10 @@ export function recoverRuns(
 	};
 }
 
+export interface ContinuationCheck extends ToolCall {
+	readonly pathReferences: boolean;
+}
+
 export function findContinuation(entries: readonly SessionEntry[], recovery: SessionRecovery) {
 	const runs = new Map<string, { rootId: string; pathReferences: boolean; prompt?: string; result?: RunResult }>();
 	const lastByRoot = new Map<string, string>();
@@ -103,7 +107,7 @@ export function findContinuation(entries: readonly SessionEntry[], recovery: Ses
 		if (prompt === undefined) continue;
 		const steers = recovery.unappliedSteers.filter((steer) => runs.get(steer.runId)?.rootId === run.rootId);
 		if (run.result?.stopReason === "model_stop" && !steers.length) continue;
-		const checks: (ToolCall & { pathReferences: boolean })[] = [];
+		const checks: ContinuationCheck[] = [];
 		let calls: readonly ToolCall[] = [];
 		for (const entry of entries) {
 			if (!entry.runId || entry.type !== "message_committed") continue;

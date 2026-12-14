@@ -13,6 +13,42 @@ beforeEach(async () => {
 	project = join(root, "project");
 	await mkdir(project);
 });
+afterEach(async () => {
+	await rm(root, { recursive: true, force: true });
+});
+
+it("选中真实名称以 @ 开头的文件时插入显式当前目录前缀", async () => {
+	await writeFile(join(project, "@entry.ts"), "");
+	const { screen, model, visible, exit } = await launchTui(root, [() => answer()], ["--workspace", project]);
+	try {
+		screen.send("检查 @ent");
+		await visible("→ @entry.ts");
+		screen.key("\r");
+		await visible("检查 @./@entry.ts");
+		expect(model.requests).toHaveLength(0);
+		screen.key("\r");
+		await visible("任务结束");
+		expect(model.requests[0]?.messages.at(-1)?.content).toBe("检查 @./@entry.ts");
+	} finally {
+		await exit();
+	}
+});
+
+it("Tab 后立即 Esc 取消未返回的单项补全，不覆盖原文", async () => {
+	await writeFile(join(project, "only.ts"), "");
+	const { screen, model, visible, exit } = await launchTui(root, [() => answer()], ["--workspace", project]);
+	try {
+		screen.send("保留 on\t\x1b");
+		await visible("保留 on");
+		// 等待异步文件枚举有机会完成，再继续编辑。
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		screen.send(" 原文\r");
+		await visible("任务结束");
+		expect(model.requests[0]?.messages.at(-1)?.content).toBe("保留 on 原文");
+	} finally {
+		await exit();
+	}
+});
 
 it("@ 按名称模糊排序、限定目录、保留引用原文，跨重启不附带正文", async () => {
 	for (const dir of ["lib", "src/深 层"]) {
@@ -51,9 +87,6 @@ it("@ 按名称模糊排序、限定目录、保留引用原文，跨重启不�
 		await reopened.exit();
 	}
 }, 15000);
-afterEach(async () => {
-	await rm(root, { recursive: true, force: true });
-});
 
 it("父目录、越界链接、忽略目录和无匹配前缀均无候选", async () => {
 	await writeFile(join(root, "forbidden.txt"), "");
@@ -72,7 +105,9 @@ it("父目录、越界链接、忽略目录和无匹配前缀均无候选", asyn
 });
 
 it("Tab 排除忽略项、元数据、依赖与越界链接，最多 20 项，Esc 后可继续编辑", async () => {
-	await mkdir(join(project, ".git"));
+	await mkdir(join(project, ".git/info"), { recursive: true });
+	await writeFile(join(project, ".git/info/exclude"), "local-only.txt\n");
+	await writeFile(join(project, "local-only.txt"), "");
 	await mkdir(join(project, "node_modules"));
 	await symlink(root, join(project, "outside"), process.platform === "win32" ? "junction" : "dir");
 	await writeFile(join(root, "forbidden.txt"), "");
@@ -84,7 +119,7 @@ it("Tab 排除忽略项、元数据、依赖与越界链接，最多 20 项，Es
 	try {
 		screen.send("选择 \t");
 		await visible("keep.tmp");
-		expect(screen.text).not.toMatch(/hidden.tmp|node_modules|\.git\/|outside/);
+		expect(screen.text).not.toMatch(/hidden.tmp|node_modules|\.git\/|outside|local-only.txt/);
 		screen.send("\x1bz\t");
 		await visible("z19");
 		expect(screen.text).not.toContain("z20");

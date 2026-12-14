@@ -22,6 +22,18 @@ export function answer(content = "已完成", reasoningContent: string | null = 
 	};
 }
 
+export function batch(...calls: [string, object][]): ModelStep {
+	const toolCalls = calls.map(([toolName, args], index) => ({
+		toolCallId: String(index),
+		toolName,
+		argumentsJson: JSON.stringify(args),
+	}));
+	return () => {
+		const response = answer("");
+		return { ...response, finishReason: "tool_calls", message: { ...response.message, toolCalls } };
+	};
+}
+
 export async function launchTui(root: string, steps: ModelStep[], argv: string[] = []) {
 	const screen = new SimulatedTerminal();
 	const model = new ScriptedModel(steps);
@@ -41,7 +53,7 @@ export async function launchTui(root: string, steps: ModelStep[], argv: string[]
 		visible,
 		result,
 		async exit() {
-			if (screen.active) screen.send("\u0015/exit\r");
+			if (screen.active) screen.send("\x1b\u0015/exit\r");
 			expect(await result).toBe(0);
 		},
 	};

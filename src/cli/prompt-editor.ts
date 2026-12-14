@@ -1,6 +1,7 @@
 import { type AutocompleteProvider, Editor, getKeybindings, SelectList, Text, type TUI } from "@earendil-works/pi-tui";
 import { wordWrapLine } from "@earendil-works/pi-tui/dist/components/editor.js";
 import { COMMAND_HELP } from "../interaction/commands.ts";
+import { MAX_PATH_CANDIDATES } from "./path-completion.ts";
 
 const commands = COMMAND_HELP.map(([label, description]) => ({
 	label,
@@ -50,7 +51,7 @@ export class PromptEditor {
 	}
 
 	private createEditor() {
-		const editor = new Editor(this.screen, theme, { autocompleteMaxVisible: 20 });
+		const editor = new Editor(this.screen, theme, { autocompleteMaxVisible: MAX_PATH_CANDIDATES });
 		editor.setAutocompleteProvider(this.paths);
 		return editor;
 	}
@@ -173,8 +174,11 @@ export class PromptEditor {
 			this.clear();
 			if (saved) this.editor = saved;
 			this.onSubmit?.(value);
-		} else if (keys.matches(data, "tui.select.cancel")) this.onEscape?.();
-		else {
+		} else if (keys.matches(data, "tui.select.cancel")) {
+			// 重置补全提供器还会取消未展示的请求，避免迟到的单项补全改写输入。
+			this.editor.setAutocompleteProvider(this.paths);
+			this.onEscape?.();
+		} else {
 			if (keys.matches(data, "tui.editor.cursorUp") && this.history.length && this.browse(1)) return;
 			if (keys.matches(data, "tui.editor.cursorDown") && this.index >= 0 && this.browse(-1)) return;
 			if (/[⇥␍]/u.test(data)) this.editor.insertTextAtCursor(encode(data));
