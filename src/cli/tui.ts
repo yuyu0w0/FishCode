@@ -18,7 +18,7 @@ import { createLineUi } from "./line-ui.ts";
 import { PromptEditor } from "./prompt-editor.ts";
 import { CliRenderer, errorMessage } from "./render.ts";
 
-const DEFAULT_APP_KEYBINDINGS = { toggleThinking: "ctrl+t", exitEmpty: "ctrl+d" } as const;
+const DEFAULT_APP_KEYBINDINGS = { toggleThinking: "ctrl+t", toggleTools: "ctrl+o", exitEmpty: "ctrl+d" } as const;
 
 export async function startTui(
 	terminal: Terminal,
@@ -171,6 +171,11 @@ export async function startTui(
 				if (isKeyRelease(data) || editor.pasting) return;
 				const interrupt = getKeybindings().matches(data, "tui.input.copy");
 				if (!interrupt) cleared = false;
+				if (matchesKey(data, DEFAULT_APP_KEYBINDINGS.toggleTools)) {
+					conversation.toggleTools();
+					screen.requestRender();
+					return { consume: true };
+				}
 				if (matchesKey(data, DEFAULT_APP_KEYBINDINGS.toggleThinking)) {
 					conversation.toggleThinking();
 					screen.requestRender();

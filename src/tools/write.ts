@@ -106,7 +106,14 @@ export function createWriteTool(
 							status: "success",
 							sideEffectStatus,
 							content: `已${fileCreated ? "创建" : "覆盖"} ${path}（${bytesWritten} 字节）`,
-							details: { path, operation, parentsCreated, fileCreated, bytesWritten },
+							details: {
+								path,
+								operation,
+								parentsCreated,
+								fileCreated,
+								bytesWritten,
+								linesWritten: (content.match(/\n/g)?.length ?? 0) + Number(!!content && !content.endsWith("\n")),
+							},
 							error: null,
 						};
 					},

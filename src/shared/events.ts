@@ -41,7 +41,7 @@ interface EventPayloads {
 		readonly finishReason: ModelFinishReason | null;
 		readonly usage: TokenUsage;
 	};
-	tool_start: { readonly toolCallId: string; readonly toolName: string };
+	tool_start: { readonly toolCallId: string; readonly toolName: string; readonly target?: string };
 	tool_update: { readonly toolCallId: string; readonly content: string };
 	tool_end: { readonly result: ToolResult };
 	steer_queued: { readonly steer: SteerMessage };

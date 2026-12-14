@@ -13,6 +13,7 @@ import {
 import type { AgentEvent } from "../shared/events.ts";
 import type { Message } from "../shared/messages.ts";
 import { SafeStream } from "./render.ts";
+import { ToolCard } from "./tool-card.ts";
 
 function style(attributes: TextStyle) {
 	return (text: string) => styleText(text, attributes, getTerminalColorMode());
@@ -120,6 +121,8 @@ export class Conversation extends Container {
 	private runId: string | undefined;
 	private readonly replies = new Map<string, AssistantReply>();
 	private readonly latest = new Map<string, AssistantReply>();
+	private readonly tools = { expanded: false };
+	private readonly activeTools = new Map<string, ToolCard>();
 
 	constructor(secret: string, redact: (text: string) => string) {
 		super();
@@ -129,6 +132,8 @@ export class Conversation extends Container {
 
 	open(sessionId: string) {
 		this.clear();
+		this.activeTools.clear();
+		if (this.sessionId !== sessionId) this.tools.expanded = false;
 		if (this.sessionId !== sessionId) this.thinking.expanded = false;
 		this.sessionId = sessionId;
 		this.runId = undefined;
@@ -142,6 +147,10 @@ export class Conversation extends Container {
 
 	toggleThinking() {
 		if (this.thinking.enabled) this.thinking.expanded = !this.thinking.expanded;
+	}
+
+	toggleTools() {
+		this.tools.expanded = !this.tools.expanded;
 	}
 
 	private addReply() {
@@ -159,13 +168,26 @@ export class Conversation extends Container {
 		}
 	}
 
-	/** 返回 false 时交给逐行渲染器处理工具、补充和运行状态。 */
+	/** 返回 false 时交给逐行渲染器处理补充和运行状态。 */
 	accept(event: AgentEvent): boolean {
 		if (event.sessionId !== this.sessionId) return true;
 		if (event.type === "run_start") this.runId = event.runId;
 		if (event.runId !== this.runId) return true;
 		const time = Date.parse(event.timestamp);
-		if (event.type === "model_delta" || event.type === "model_end") {
+		if (event.type === "tool_start") {
+			const { toolCallId, toolName, target } = event.payload;
+			const card = new ToolCard(this.tools, this.redact);
+			card.start(toolName, target);
+			this.activeTools.set(toolCallId, card);
+			this.addChild(card);
+		} else if (event.type === "tool_end") {
+			const { result } = event.payload;
+			const active = this.activeTools.get(result.toolCallId);
+			const card = active ?? new ToolCard(this.tools, this.redact);
+			if (!active) this.addChild(card);
+			card.finish(result);
+			this.activeTools.delete(result.toolCallId);
+		} else if (event.type === "model_delta" || event.type === "model_end") {
 			const { requestId, attemptId, purpose } = event.payload;
 			if (purpose === "summary") return true;
 			const key = JSON.stringify([requestId, attemptId]);
@@ -201,7 +223,11 @@ export class Conversation extends Container {
 			this.replies.clear();
 			this.latest.clear();
 		} else {
-			if (event.type === "run_end") this.runId = undefined;
+			if (event.type === "run_end") {
+				for (const card of this.activeTools.values()) card.missing();
+				this.activeTools.clear();
+				this.runId = undefined;
+			}
 			return false;
 		}
 		return true;

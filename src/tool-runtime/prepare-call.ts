@@ -1,4 +1,5 @@
 import type { AppError, JsonObject } from "../shared/errors.ts";
+import type { AgentEvent } from "../shared/events.ts";
 import type { ToolCall } from "../shared/messages.ts";
 import type { PreparedToolCall, ToolExecutionContext, ToolResult } from "../shared/tools.ts";
 import { type RegisteredTool, type ToolRegistry, UnvalidatedArgumentsError } from "./registry.ts";
@@ -19,7 +20,7 @@ export interface ToolCallHooks {
 		context: ToolExecutionContext,
 	) => BeforeToolCallDecision | Promise<BeforeToolCallDecision>;
 	/** 最终参数校验通过后、同步进入工具实现前记录启动。 */
-	readonly onToolStart?: (call: Pick<PreparedToolCall, "toolCallId" | "toolName">) => void;
+	readonly onToolStart?: (call: Extract<AgentEvent, { type: "tool_start" }>["payload"]) => void;
 	readonly afterToolCall?: (result: ToolResult, context: ToolExecutionContext) => void | Promise<void>;
 }
 
@@ -124,6 +125,16 @@ export function prepareToolCall(registry: ToolRegistry, call: ToolCall): ToolPre
 	};
 }
 
+/** 只投影展示需要的字段，不转发写入正文和编辑参数。 */
+function startSummary({ toolName, toolCallId, arguments: args }: PreparedToolCall) {
+	const identity = { toolCallId, toolName };
+	if (!args || typeof args !== "object" || !("path" in args) || typeof args.path !== "string") return identity;
+	if (toolName !== "read") return { ...identity, target: args.path };
+	const offset = "offset" in args && typeof args.offset === "number" ? args.offset : 1;
+	const limit = "limit" in args && typeof args.limit === "number" ? `，最多 ${args.limit} 行` : "";
+	return { ...identity, target: `${args.path} · 从第 ${offset} 行${limit}` };
+}
+
 /** 在调度器授予执行名额后调用；取消只通知工具，必须等待实际操作完成清理。 */
 export async function executePreparedToolCall(
 	prepared: ReadyToolCall,
@@ -155,7 +166,7 @@ export async function executePreparedToolCall(
 		const output = await tool.execute(
 			call.arguments,
 			context,
-			onToolStart ? () => onToolStart({ toolCallId: call.toolCallId, toolName: call.toolName }) : undefined,
+			onToolStart ? () => onToolStart(startSummary(call)) : undefined,
 		);
 		// Error 子类的自定义字段不能由 structuredClone 保留，先投影为共享错误协议。
 		const error = output.error;
