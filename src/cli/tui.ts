@@ -160,12 +160,8 @@ export async function startTui(
 		events,
 		report,
 		read(controller: InteractionController) {
-			let submitting = 0;
 			editor.onSubmit = (value) => {
-				submitting++;
-				void controller.submit(value).finally(() => {
-					submitting--;
-				});
+				void controller.submit(value);
 			};
 			editor.onEscape = () => {
 				if (selecting) void controller.submit("/cancel");
@@ -185,10 +181,8 @@ export async function startTui(
 					return { consume: true };
 				}
 				if (!interrupt) return;
-				// 取消也要排在同一批终端输入中已经提交的消息之后。
-				if (controller.running || submitting) void controller.submit("/cancel");
-				else if (cleared) void controller.submit("/exit");
-				else {
+				controller.interrupt(cleared ? "exit" : "stay");
+				if (!controller.running && !cleared) {
 					editor.clear();
 					cleared = true;
 					screen.requestRender();

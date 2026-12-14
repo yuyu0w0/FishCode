@@ -175,10 +175,13 @@ export class InteractionController {
 		else this.show({ kind: "run_stopping", requested: !!state && loop.cancel(this.currentSessionId, state.runId) });
 	}
 
-	/** 用户中断（如 Ctrl+C）：运行中取消，否则退出。 */
-	interrupt() {
-		if (this.active) this.cancel();
-		else this.requestExit();
+	/** 中断和普通输入按同一顺序处理，避免取消越过刚收到的补充。 */
+	interrupt(idle: "exit" | "stay" = "exit") {
+		const wasRunning = this.running;
+		this.queue = this.queue.then(() => {
+			if (this.active) this.cancel();
+			else if (!wasRunning && idle === "exit") this.requestExit();
+		});
 	}
 
 	requestExit() {

@@ -1,13 +1,10 @@
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { runCli } from "../../src/cli/main.ts";
-import type { ModelResponse } from "../../src/model/types.ts";
 import { JsonlStore } from "../../src/session/jsonl-store.ts";
-import { type ModelStep, ScriptedModel } from "../helpers/scripted-model.ts";
-import { SimulatedTerminal } from "../helpers/simulated-terminal.ts";
+import type { ModelStep } from "../helpers/scripted-model.ts";
+import { answer, launchTui, pause } from "../helpers/tui-cli.ts";
 
 let root: string;
 beforeEach(async () => {
@@ -17,44 +14,8 @@ afterEach(async () => {
 	await rm(root, { recursive: true, force: true });
 });
 
-function answer(content: string, reasoningContent: string | null = null): ModelResponse {
-	return {
-		message: {
-			role: "assistant",
-			messageId: crypto.randomUUID(),
-			createdAt: new Date().toISOString(),
-			content,
-			reasoningContent,
-			toolCalls: [],
-		},
-		finishReason: "stop",
-		usage: { inputTokens: null, outputTokens: null, totalTokens: null, cacheHitTokens: null, cacheMissTokens: null },
-		usageIncomplete: true,
-	};
-}
-
-async function launch(steps: ModelStep[], argv: string[] = []) {
-	const screen = new SimulatedTerminal();
-	const model = new ScriptedModel(steps);
-	const result = runCli(argv, {
-		cwd: root,
-		terminal: true,
-		tuiTerminal: screen,
-		model,
-		input: new PassThrough(),
-		env: { FISHCODE_HOME: join(root, "state"), DEEPSEEK_API_KEY: "offline-key", DEEPSEEK_THINKING: "enabled" },
-	});
-	const visible = (text: string) => vi.waitFor(() => expect(screen.text).toContain(text), { timeout: 3000 });
-	await visible("空闲");
-	return {
-		screen,
-		model,
-		visible,
-		async exit() {
-			if (screen.active) screen.send("\u0015/exit\r");
-			expect(await result).toBe(0);
-		},
-	};
+function launch(steps: ModelStep[], argv?: string[]) {
+	return launchTui(root, steps, argv);
 }
 
 it("流式失败保留部分回答并且只显示一次原因，后续运行不拼接旧内容", async () => {
@@ -140,16 +101,8 @@ it("恢复会话可展开已保存的思考，不推算耗时，切换会话重�
 	}
 });
 
-function pauseStream() {
-	let finish = () => {};
-	const wait = new Promise<void>((resolve) => {
-		finish = resolve;
-	});
-	return { finish, wait };
-}
-
 it("思考默认折叠，Ctrl+T 全局展开，关闭思考后隐藏，编辑区仍可用", async () => {
-	const { finish, wait } = pauseStream();
+	const { release: finish, wait } = pause();
 	const cli = await launch([
 		async ({ requestId }, options) => {
 			const ids = { requestId, attemptId: "first" };
@@ -295,7 +248,7 @@ it("同一请求的不同尝试和交错请求分别更新，忽略摘要和工�
 });
 
 it("分段 Markdown 更新同一条回答，编辑中的中文和光标位置不变", async () => {
-	const { finish, wait } = pauseStream();
+	const { release: finish, wait } = pause();
 	const cli = await launch([
 		async (request, options) => {
 			const parts = ["**结论**\n\n```ts\nconst x", " = 42;\n```\n\n已完成"];

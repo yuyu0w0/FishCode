@@ -1,14 +1,11 @@
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { runCli } from "../../src/cli/main.ts";
 import { SUMMARY_SECTIONS } from "../../src/context/summary-prompt.ts";
-import type { ModelResponse } from "../../src/model/types.ts";
 import { JsonlStore } from "../../src/session/jsonl-store.ts";
-import { type ModelStep, ScriptedModel } from "../helpers/scripted-model.ts";
-import { SimulatedTerminal } from "../helpers/simulated-terminal.ts";
+import type { ModelStep } from "../helpers/scripted-model.ts";
+import { answer, launchTui, pause } from "../helpers/tui-cli.ts";
 
 let root: string;
 beforeEach(async () => {
@@ -18,35 +15,8 @@ afterEach(async () => {
 	await rm(root, { recursive: true, force: true });
 });
 
-function answer(content = "已完成"): ModelResponse {
-	return {
-		message: {
-			role: "assistant",
-			messageId: crypto.randomUUID(),
-			createdAt: new Date().toISOString(),
-			content,
-			reasoningContent: null,
-			toolCalls: [],
-		},
-		finishReason: "stop",
-		usage: { inputTokens: null, outputTokens: null, totalTokens: null, cacheHitTokens: null, cacheMissTokens: null },
-		usageIncomplete: true,
-	};
-}
-
 async function launch(steps: ModelStep[] = [() => answer()]) {
-	const screen = new SimulatedTerminal();
-	const model = new ScriptedModel(steps);
-	const result = runCli([], {
-		cwd: root,
-		terminal: true,
-		tuiTerminal: screen,
-		model,
-		input: new PassThrough(),
-		env: { FISHCODE_HOME: join(root, "state"), DEEPSEEK_API_KEY: "offline-key" },
-	});
-	const visible = (text: string) => vi.waitFor(() => expect(screen.text).toContain(text), { timeout: 7000 });
-	await visible("空闲");
+	const { screen, model, visible, result } = await launchTui(root, steps);
 	const store = new JsonlStore(join(root, "state"));
 	const id = screen.text.match(/已创建会话 (\S+)/u)?.[1];
 	if (!id) throw new Error("未创建会话");
@@ -55,7 +25,7 @@ async function launch(steps: ModelStep[] = [() => answer()]) {
 
 it("多行粘贴可一次撤销，换行与缩进原样提交", async () => {
 	const { screen, model, visible, result } = await launch();
-	const code = "    函数() {\r\n\treturn 1;\r\n    }";
+	const code = "    函数() {\r\n\treturn 1;\r\n    }\n⇥␍\t\uFE00";
 	screen.key("\x1b[200~撤销\n这段\x1b[201~");
 	screen.key("\x1f");
 	screen.key(`\x1b[200~${code}\x1b[201~`);
@@ -94,7 +64,7 @@ it("命令候选支持方向键、Tab、回车和 Esc，补全只改光标处的
 	expect(model.requests[0]?.messages.at(-1)?.content).toBe("/co 作为文本");
 });
 
-it("上下键在多行边界浏览最近 100 条输入，去除相邻重复并恢复草稿及光标", async () => {
+it("上下键在多行边界浏览最近 100 条输入，去除相邻重复并恢复编辑内容及光标", async () => {
 	const gate = pause();
 	const { screen, model, visible, result } = await launch([
 		async () => {
@@ -131,8 +101,9 @@ it.each(["\x03\x03", "\x04"])("空闲时 Ctrl+C 清空，连续两次或空输�
 	screen.key("\x03");
 	await vi.waitFor(() => expect(screen.text).not.toContain("待清空"));
 	expect(screen.active).toBe(true);
-	screen.send("重置连按\x03");
-	await vi.waitFor(() => expect(screen.text).not.toContain("重置连按"));
+	screen.send("/help\r重置连按\x03");
+	await visible("FishCode 交互命令");
+	expect(screen.text).not.toContain("重置连按");
 	expect(screen.active).toBe(true);
 	screen.send("a\x7f");
 	screen.send(quit);
@@ -140,14 +111,6 @@ it.each(["\x03\x03", "\x04"])("空闲时 Ctrl+C 清空，连续两次或空输�
 	expect(screen.active).toBe(false);
 	expect(model.requests).toHaveLength(0);
 });
-
-function pause() {
-	let release = () => {};
-	const wait = new Promise<void>((done) => {
-		release = done;
-	});
-	return { wait, release };
-}
 
 it("生成中立即显示待应用补充，按接收顺序提交，应用后只保留一次正文", async () => {
 	const gate = pause();
@@ -223,6 +186,7 @@ it.each(["\x03", "/cancel\r"])(
 			if (cancel === "\x03") expect(texts?.slice(-2)).toEqual(["先接收", "拒收内容"]);
 			expect(texts?.filter((text) => text === "拒收内容")).toHaveLength(1);
 			expect(screen.text.match(/你：拒收内容/g)).toHaveLength(1);
+			if (cancel === "/cancel\r") expect(screen.text).toContain("新编辑");
 			expect(
 				(await entries()).filter((e) => e.type === "message_committed" && e.payload.message.content === "拒收内容"),
 			).toHaveLength(1);
@@ -285,7 +249,12 @@ it.each(["正常结束", "/exit"])(
 		const { screen, model, result, visible, entries } = await launch([
 			() => {
 				const first = answer("开始检查");
-				const command = "printf done > edited.txt; while [ ! -f release ]; do sleep 0.05; done";
+				const command = [
+					process.platform === "win32" ? "cat /proc/$$/winpid > shell.pid" : "echo $$ > shell.pid",
+					"printf done > edited.txt",
+					"while [ ! -f release ] && (( SECONDS < 10 )); do sleep 0.05; done",
+					"printf finished > completed.txt",
+				].join("\n");
 				return {
 					...first,
 					finishReason: "tool_calls",
@@ -317,13 +286,20 @@ it.each(["正常结束", "/exit"])(
 			expect(await result).toBe(0);
 		}
 		expect(screen.active).toBe(false);
+		const pid = Number(await readFile(join(root, "shell.pid"), "utf8"));
+		expect(pid).toBeGreaterThan(1);
+		expect(() => process.kill(pid, 0)).toThrowError(expect.objectContaining({ code: "ESRCH" }));
 		expect(await readFile(join(root, "edited.txt"), "utf8")).toBe("done");
+		if (action === "/exit")
+			await expect(readFile(join(root, "completed.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+		else expect(await readFile(join(root, "completed.txt"), "utf8")).toBe("finished");
 		const saved = await entries();
 		expect(saved.at(-1)).toMatchObject({
 			type: "run_end",
 			payload: {
 				result: {
 					stopReason: action === "/exit" ? "cancelled" : "model_stop",
+					toolResults: [{ details: { stopReason: action === "/exit" ? "cancelled" : null, logComplete: true } }],
 					unappliedSteers: action === "/exit" ? [{ content: "保留文件" }] : [],
 				},
 			},
@@ -380,3 +356,23 @@ it("紧接补充的 Ctrl+C 仍按输入顺序处理，切换会话隔离草稿�
 		expect(await result).toBe(0);
 	}
 }, 15000);
+
+it("长行折行时上下键先移动光标，修改调回的历史后保留新输入", async () => {
+	const { screen, model, result, visible } = await launch([() => answer(), () => answer("收到修改")]);
+	screen.send("旧问题\r");
+	await visible("任务结束 model_stop");
+	const long = "a".repeat(104);
+	screen.key(`\x1b[200~${long}\x1b[201~`);
+	await visible("aaaaa");
+	screen.key("\x1b[A");
+	screen.send("插入\r");
+	await visible("收到修改");
+	await visible("空闲");
+	expect(model.requests[1]?.messages.at(-1)?.content).toBe(`aaaaa插入${"a".repeat(99)}`);
+	screen.key("\x1b[A");
+	screen.send("新后缀");
+	screen.key("\x1b[B");
+	await visible("新后缀");
+	screen.send("\x03/exit\r");
+	expect(await result).toBe(0);
+}, 12000);

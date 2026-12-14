@@ -1,4 +1,5 @@
 import { Editor, getKeybindings, SelectList, Text, type TUI } from "@earendil-works/pi-tui";
+import { wordWrapLine } from "@earendil-works/pi-tui/dist/components/editor.js";
 import { COMMAND_HELP } from "../interaction/commands.ts";
 
 const commands = COMMAND_HELP.map(([label, description]) => ({
@@ -13,15 +14,15 @@ const theme = {
 	selectList: { selectedPrefix: plain, selectedText: plain, description: plain, scrollInfo: plain, noMatch: plain },
 };
 
-// pi-tui 会展开制表符、合并 CRLF。用单个可见字形保留它们，原有同名字形加变体选择符区分。
+// pi-tui 会展开制表符、合并 CRLF。控制符和同名字形各用一个带不同变体选择符的字素表示。
 function encode(text: string) {
-	return text.replace(/[⇥␍]/gu, "$&\uFE00").replaceAll("\t", "⇥").replaceAll("\r", "␍");
+	return text.replace(/[⇥␍]/gu, "$&\uFE00").replaceAll("\t", "⇥\uFE01").replaceAll("\r", "␍\uFE01");
 }
 
 function decode(text: string) {
-	return text.replace(/[⇥␍]\uFE00?/gu, (token) => {
-		if (token.length > 1) return token.charAt(0);
-		return token === "⇥" ? "\t" : "\r";
+	return text.replace(/[⇥␍][\uFE00\uFE01]/gu, (token) => {
+		if (token.endsWith("\uFE00")) return token.charAt(0);
+		return token.startsWith("⇥") ? "\t" : "\r";
 	});
 }
 
@@ -37,7 +38,7 @@ export class PromptEditor {
 	private readonly histories = new Map<string, string[]>();
 	private history: string[] = [];
 	private index = -1;
-	private draft: Editor | undefined;
+	private savedEditor: Editor | undefined;
 
 	constructor(screen: TUI, redact: (text: string) => string) {
 		this.screen = screen;
@@ -65,7 +66,7 @@ export class PromptEditor {
 		this.editor = new Editor(this.screen, theme);
 		this.menu = undefined;
 		this.index = -1;
-		this.draft = undefined;
+		this.savedEditor = undefined;
 	}
 
 	get empty() {
@@ -76,19 +77,30 @@ export class PromptEditor {
 		return this.paste !== undefined;
 	}
 
-	private browse(direction: number) {
+	private browse(direction: 1 | -1) {
+		const { line, col } = this.editor.getCursor();
+		const lines = this.editor.getLines();
+		if (line !== (direction === 1 ? 0 : lines.length - 1)) return false;
+		// 光标还在折行内部时，方向键由编辑器处理。
+		const chunks = wordWrapLine(lines[line] ?? "", Math.max(1, this.screen.terminal.columns - 1));
+		if (direction === 1 ? col >= (chunks[1]?.startIndex ?? Infinity) : col < (chunks.at(-1)?.startIndex ?? 0))
+			return false;
 		const next = this.index + direction;
-		if (next === -1 && this.draft) {
-			this.editor = this.draft;
-			this.draft = undefined;
+		if (next === -1 && this.savedEditor) {
+			this.editor = this.savedEditor;
+			this.savedEditor = undefined;
 		} else {
 			const entry = this.history[next];
-			if (entry === undefined) return;
-			this.draft ??= this.editor;
+			if (entry === undefined) return false;
+			this.savedEditor ??= this.editor;
 			this.editor = new Editor(this.screen, theme);
 			this.editor.setText(encode(entry));
+			this.editor.onChange = () => {
+				this.index = -1;
+			};
 		}
 		this.index = next;
+		return true;
 	}
 
 	render(width: number) {
@@ -137,15 +149,16 @@ export class PromptEditor {
 		}
 		if (submit) {
 			const value = decode(this.editor.getText());
+			const saved = this.savedEditor;
 			this.clear();
+			if (saved) this.editor = saved;
 			this.onSubmit?.(value);
 		} else if (keys.matches(data, "tui.select.cancel")) this.onEscape?.();
 		else {
-			const row = this.editor.getCursor().line;
-			if (keys.matches(data, "tui.editor.cursorUp") && row === 0 && this.history.length) return this.browse(1);
-			if (keys.matches(data, "tui.editor.cursorDown") && this.draft && row === this.editor.getLines().length - 1)
-				return this.browse(-1);
-			this.editor.handleInput(data.replace(/[⇥␍]/gu, "$&\uFE00"));
+			if (keys.matches(data, "tui.editor.cursorUp") && this.history.length && this.browse(1)) return;
+			if (keys.matches(data, "tui.editor.cursorDown") && this.index >= 0 && this.browse(-1)) return;
+			if (/[⇥␍]/u.test(data)) this.editor.insertTextAtCursor(encode(data));
+			else this.editor.handleInput(data);
 			const { line, col } = this.editor.getCursor();
 			if (line !== 0) return;
 			const prefix = this.editor.getText().slice(0, col);
