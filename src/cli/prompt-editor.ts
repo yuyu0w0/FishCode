@@ -1,4 +1,4 @@
-import { Editor, getKeybindings, SelectList, Text, type TUI } from "@earendil-works/pi-tui";
+import { type AutocompleteProvider, Editor, getKeybindings, SelectList, Text, type TUI } from "@earendil-works/pi-tui";
 import { wordWrapLine } from "@earendil-works/pi-tui/dist/components/editor.js";
 import { COMMAND_HELP } from "../interaction/commands.ts";
 
@@ -40,10 +40,19 @@ export class PromptEditor {
 	private index = -1;
 	private savedEditor: Editor | undefined;
 
-	constructor(screen: TUI, redact: (text: string) => string) {
+	private readonly paths: AutocompleteProvider;
+
+	constructor(screen: TUI, redact: (text: string) => string, paths: AutocompleteProvider) {
 		this.screen = screen;
 		this.redact = redact;
-		this.editor = new Editor(screen, theme);
+		this.paths = paths;
+		this.editor = this.createEditor();
+	}
+
+	private createEditor() {
+		const editor = new Editor(this.screen, theme, { autocompleteMaxVisible: 20 });
+		editor.setAutocompleteProvider(this.paths);
+		return editor;
 	}
 
 	invalidate() {
@@ -63,7 +72,7 @@ export class PromptEditor {
 	}
 
 	clear() {
-		this.editor = new Editor(this.screen, theme);
+		this.editor = this.createEditor();
 		this.menu = undefined;
 		this.index = -1;
 		this.savedEditor = undefined;
@@ -93,7 +102,7 @@ export class PromptEditor {
 			const entry = this.history[next];
 			if (entry === undefined) return false;
 			this.savedEditor ??= this.editor;
-			this.editor = new Editor(this.screen, theme);
+			this.editor = this.createEditor();
 			this.editor.setText(encode(entry));
 			this.editor.onChange = () => {
 				this.index = -1;
@@ -128,6 +137,17 @@ export class PromptEditor {
 			return;
 		}
 		const keys = getKeybindings();
+		if (
+			this.editor.isShowingAutocomplete() &&
+			(keys.matches(data, "tui.select.confirm") ||
+				keys.matches(data, "tui.select.cancel") ||
+				keys.matches(data, "tui.select.up") ||
+				keys.matches(data, "tui.select.down") ||
+				keys.matches(data, "tui.input.tab"))
+		) {
+			this.editor.handleInput(data);
+			return;
+		}
 		if (keys.matches(data, "tui.input.newLine") || data === "\n") {
 			this.menu = undefined;
 			this.editor.insertTextAtCursor("\n");

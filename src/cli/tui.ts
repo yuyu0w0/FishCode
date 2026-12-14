@@ -15,6 +15,7 @@ import type { InteractionController, InteractionUi } from "../interaction/contro
 import type { EventSink } from "../shared/events.ts";
 import { Conversation } from "./assistant-reply.ts";
 import { createLineUi } from "./line-ui.ts";
+import { pathCompletion } from "./path-completion.ts";
 import { PromptEditor } from "./prompt-editor.ts";
 import { CliRenderer, errorMessage } from "./render.ts";
 
@@ -46,7 +47,7 @@ export async function startTui(
 	const pending = new Map<string, string>();
 	const waiting = new Text("", 0, 0);
 	const drafts = new Text("", 0, 0);
-	const editor = new PromptEditor(screen, redact);
+	const editor = new PromptEditor(screen, redact, await pathCompletion(workspaceRoot, redact));
 	let close = () => {};
 	const closed = new Promise<void>((resolve) => {
 		close = resolve;
