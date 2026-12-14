@@ -1,0 +1,194 @@
+import {
+	type Component,
+	Container,
+	getTerminalColorMode,
+	indexedColor,
+	Markdown,
+	type MarkdownTheme,
+	styleText,
+	Text,
+	type TextStyle,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
+import type { AgentEvent } from "../shared/events.ts";
+import type { Message } from "../shared/messages.ts";
+import { SafeStream } from "./render.ts";
+
+function style(attributes: TextStyle) {
+	return (text: string) => styleText(text, attributes, getTerminalColorMode());
+}
+
+const accent = style({ fg: indexedColor(6) });
+const muted = style({ dim: true });
+interface ThinkingDisplay {
+	enabled: boolean;
+	expanded: boolean;
+}
+
+const theme: MarkdownTheme = {
+	heading: accent,
+	link: accent,
+	linkUrl: muted,
+	code: accent,
+	codeBlock: style({ fg: indexedColor(2) }),
+	codeBlockBorder: muted,
+	quote: style({ italic: true }),
+	quoteBorder: muted,
+	hr: muted,
+	listBullet: accent,
+	bold: style({ bold: true }),
+	italic: style({ italic: true }),
+	strikethrough: style({ strikethrough: true }),
+	underline: style({ underline: true }),
+};
+
+/** 标签独立于 Markdown 源文，避免破坏首行标题、列表或代码块。 */
+class AssistantReply implements Component {
+	private readonly body = new Markdown("", 0, 0, theme);
+	private readonly stream: SafeStream;
+	private content = "";
+	private readonly thinking: ThinkingDisplay;
+	private readonly reasoningStream: SafeStream;
+	private readonly details = new Text("", 0, 0);
+	private reasoning = "";
+	private startedAt?: number;
+	private elapsedMs?: number;
+
+	constructor(secret: string, thinking: ThinkingDisplay) {
+		this.stream = new SafeStream(secret);
+		this.thinking = thinking;
+		this.reasoningStream = new SafeStream(secret);
+	}
+
+	think(text: string, time: number) {
+		this.startedAt ??= time;
+		this.reasoning += this.reasoningStream.push(text);
+		this.details.setText(muted(this.reasoning));
+	}
+
+	endThinking(time: number) {
+		if (this.startedAt === undefined || this.elapsedMs !== undefined) return;
+		this.elapsedMs = Math.max(0, time - this.startedAt);
+		this.reasoning += this.reasoningStream.flush();
+		this.details.setText(muted(this.reasoning));
+	}
+
+	append(text: string) {
+		this.content += this.stream.push(text);
+		this.body.setText(this.content);
+	}
+
+	finish(committed?: string, reasoning?: string) {
+		const suffix = this.stream.flush();
+		this.content = committed?.startsWith(this.content) ? committed : this.content + suffix;
+		this.body.setText(this.content);
+		this.reasoning += this.reasoningStream.flush();
+		if (reasoning?.startsWith(this.reasoning)) this.reasoning = reasoning;
+		this.details.setText(muted(this.reasoning));
+	}
+
+	invalidate() {
+		this.body.invalidate();
+		this.details.invalidate();
+	}
+
+	render(width: number) {
+		const lines: string[] = [];
+		if (this.thinking.enabled && (this.reasoning || this.startedAt !== undefined)) {
+			const ms = this.elapsedMs;
+			let label = this.startedAt === undefined ? "思考" : "思考中";
+			if (ms !== undefined) label = `思考 ${ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`}`;
+			const action = this.thinking.expanded ? "折叠" : "展开";
+			lines.push(...new Text(muted(`${label} · Ctrl+T ${action}`), 0, 0).render(width));
+			if (this.thinking.expanded) lines.push(...this.details.render(width));
+		}
+		const label = "FishCode：";
+		const prefix = width > visibleWidth(label) + 1 ? label : "";
+		const [first, ...rest] = this.body.render(width - visibleWidth(prefix));
+		if (first !== undefined) lines.push(accent(prefix) + first, ...rest);
+		return lines;
+	}
+}
+
+/** 同一时刻只有一个活动运行。每轮内按请求和尝试分别维护消息，旧轮次只保留展示组件。 */
+export class Conversation extends Container {
+	readonly thinking = { enabled: false, expanded: false };
+	private readonly secret: string;
+	private readonly redact: (text: string) => string;
+	private sessionId = "";
+	private runId: string | undefined;
+	private readonly replies = new Map<string, AssistantReply>();
+	private readonly latest = new Map<string, AssistantReply>();
+
+	constructor(secret: string, redact: (text: string) => string) {
+		super();
+		this.secret = secret;
+		this.redact = redact;
+	}
+
+	open(sessionId: string) {
+		this.clear();
+		this.sessionId = sessionId;
+		this.runId = undefined;
+		this.replies.clear();
+		this.latest.clear();
+	}
+
+	private addReply() {
+		const reply = new AssistantReply(this.secret, this.thinking);
+		this.addChild(reply);
+		return reply;
+	}
+
+	transcript(messages: readonly Message[]) {
+		for (const message of messages) {
+			if (message.role === "user") this.addChild(new Text(this.redact(`你：${message.content}`), 0, 0));
+			if (message.role === "assistant" && (message.content || message.reasoningContent)) {
+				this.addReply().finish(this.redact(message.content ?? ""), this.redact(message.reasoningContent ?? ""));
+			}
+		}
+	}
+
+	accept(event: AgentEvent) {
+		if (event.sessionId !== this.sessionId) return;
+		if (event.type === "run_start") this.runId = event.runId;
+		if (event.runId !== this.runId) return;
+		const time = Date.parse(event.timestamp);
+		if (event.type === "model_delta" || event.type === "model_end") {
+			const { requestId, attemptId, purpose } = event.payload;
+			if (purpose === "summary") return;
+			const key = JSON.stringify([requestId, attemptId]);
+			let reply = this.replies.get(key);
+			if (event.type === "model_end" || event.payload.channel !== "reasoningContent") reply?.endThinking(time);
+			if (event.type === "model_end") {
+				// 成功尝试可能没有增量，不能把最终消息补给先前失败的尝试。
+				if (event.payload.finishReason === "stop" || event.payload.finishReason === "tool_calls") {
+					if (reply) this.latest.set(requestId, reply);
+					else this.latest.delete(requestId);
+				}
+				return;
+			}
+			if (event.payload.channel === "argumentsJson") return;
+			if (event.payload.channel === "reasoningContent" && !this.thinking.enabled) return;
+			if (!reply) {
+				reply = this.addReply();
+				this.replies.set(key, reply);
+				this.latest.set(requestId, reply);
+			}
+			if (event.payload.channel === "reasoningContent") reply.think(event.payload.text, time);
+			else reply.append(event.payload.text);
+		} else if (event.type === "turn_end") {
+			const { requestId, content, reasoningContent } = event.payload;
+			const last = requestId ? this.latest.get(requestId) : undefined;
+			for (const reply of this.replies.values()) {
+				reply.endThinking(time);
+				if (reply !== last) reply.finish();
+			}
+			const reasoning = this.thinking.enabled ? reasoningContent : undefined;
+			if (last || content || reasoning)
+				(last ?? this.addReply()).finish(content && this.redact(content), reasoning && this.redact(reasoning));
+			this.replies.clear();
+			this.latest.clear();
+		} else if (event.type === "run_end") this.runId = undefined;
+	}
+}

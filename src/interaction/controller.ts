@@ -45,7 +45,7 @@ export type InteractionOutput =
 	| { readonly kind: "drafts_pending"; readonly count: number }
 	| { readonly kind: "error"; readonly error: unknown }
 	/** 当前没有运行或菜单，可以接收下一条输入。 */
-	| { readonly kind: "ready" }
+	| { readonly kind: "ready"; readonly thinkingEnabled: boolean }
 	/** 用户要求退出，界面应停止采集输入。 */
 	| { readonly kind: "exit" };
 
@@ -114,7 +114,8 @@ export class InteractionController {
 	}
 
 	private ready() {
-		if (!this.quitting && !this.active && !this.selection) this.show({ kind: "ready" });
+		if (!this.quitting && !this.active && !this.selection)
+			this.show({ kind: "ready", thinkingEnabled: this.modelOptions.thinking !== "disabled" });
 	}
 
 	async openSession(id: string, { showHistory }: { showHistory: boolean }) {

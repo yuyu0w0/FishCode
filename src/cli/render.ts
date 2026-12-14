@@ -17,32 +17,45 @@ export function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-export class CliRenderer {
-	private readonly write: (text: string) => void;
-	private readonly writeContent: (text: string) => void;
+/** 每条独立文本流只暂存可能跨分片的密钥前缀，其余正文立即显示。 */
+export class SafeStream {
 	private readonly secret: string;
 	private pending = "";
-	private streaming = false;
-	private lastResult: string | null = null;
 
-	constructor(write: (text: string) => void, secret: string, writeContent?: (text: string) => void) {
-		this.write = write;
+	constructor(secret: string) {
 		this.secret = secret;
-		this.writeContent =
-			writeContent ??
-			((text) => {
-				write(text);
-				this.streaming = true;
-			});
 	}
 
-	private stream(text: string) {
-		// 只暂存可能跨分片的密钥前缀，其余正文立即显示。
+	push(text: string) {
 		const safe = (this.pending + terminalText(text)).replaceAll(this.secret, "[已隐藏]");
 		let end = Math.max(0, safe.length - this.secret.length + 1);
 		while (end < safe.length && !this.secret.startsWith(safe.slice(end))) end++;
 		this.pending = safe.slice(end);
-		if (end) this.writeContent(safe.slice(0, end));
+		return safe.slice(0, end);
+	}
+
+	flush() {
+		const rest = this.pending;
+		this.pending = "";
+		return rest;
+	}
+}
+
+export class CliRenderer {
+	private readonly write: (text: string) => void;
+	private readonly stream: SafeStream;
+	private streaming = false;
+	private lastResult: string | null = null;
+
+	constructor(write: (text: string) => void, secret: string) {
+		this.write = write;
+		this.stream = new SafeStream(secret);
+	}
+
+	private writeContent(text: string) {
+		if (!text) return;
+		this.write(text);
+		this.streaming = true;
 	}
 
 	line(text: string) {
@@ -99,11 +112,11 @@ export class CliRenderer {
 	async publish(event: AgentEvent): Promise<void> {
 		switch (event.type) {
 			case "model_delta":
-				if (event.payload.channel === "content") this.stream(event.payload.text);
+				if (event.payload.channel === "content" && event.payload.purpose !== "summary")
+					this.writeContent(this.stream.push(event.payload.text));
 				break;
 			case "turn_end":
-				if (this.pending) this.writeContent(this.pending);
-				this.pending = "";
+				this.writeContent(this.stream.flush());
 				break;
 			case "tool_start":
 				this.line(`工具开始 ${event.payload.toolName} (${event.payload.toolCallId})`);

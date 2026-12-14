@@ -512,9 +512,10 @@ export class AgentLoop {
 				if (control.checkpoint()) break;
 
 				const turnIndex = control.state.turnCount + 1;
+				const requestId = randomUUID();
 				publish({ type: "turn_start", payload: { turnIndex } });
 				let finalCandidate: string | null = null;
-				let committedContent: string | null = null;
+				let committed: ModelResponse["message"] | undefined;
 				try {
 					if (control.checkpoint()) break;
 					modelFinishReason = null;
@@ -522,7 +523,7 @@ export class AgentLoop {
 					modelAttemptCount++;
 					const mainRequest: ModelRequest = {
 						...request,
-						requestId: randomUUID(),
+						requestId,
 						purpose: "agent",
 						messages: prepared.messages,
 					};
@@ -550,7 +551,7 @@ export class AgentLoop {
 					const { message, usage: requestUsage } = response;
 					const hasUsage = Object.values(requestUsage).some((tokens) => tokens !== null);
 					await append({ type: "message_committed", payload: { message, ...(hasUsage ? { requestUsage } : {}) } });
-					committedContent = message.content;
+					committed = message;
 					context.observe(sessionId, prepared.checkpoint?.checkpointId ?? null, mainRequest, response);
 					if (modelFinishReason === "stop") {
 						finalCandidate = message.messageId;
@@ -603,8 +604,10 @@ export class AgentLoop {
 						type: "turn_end",
 						payload: {
 							turnIndex,
+							requestId,
 							finishReason: modelFinishReason,
-							...(committedContent ? { content: committedContent } : {}),
+							...(committed?.content ? { content: committed.content } : {}),
+							...(committed?.reasoningContent ? { reasoningContent: committed.reasoningContent } : {}),
 						},
 					});
 				}

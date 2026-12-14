@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
-	Container,
 	getKeybindings,
 	getTerminalColorMode,
 	Input,
 	isKeyRelease,
+	matchesKey,
 	styleText,
 	type Terminal,
 	Text,
@@ -15,8 +15,11 @@ import {
 import manifest from "../../package.json" with { type: "json" };
 import type { InteractionController, InteractionUi } from "../interaction/controller.ts";
 import type { EventSink } from "../shared/events.ts";
+import { Conversation } from "./assistant-reply.ts";
 import { createLineUi } from "./line-ui.ts";
 import { CliRenderer, errorMessage } from "./render.ts";
+
+const DEFAULT_APP_KEYBINDINGS = { toggleThinking: "ctrl+t" } as const;
 
 export async function startTui(
 	terminal: Terminal,
@@ -39,7 +42,7 @@ export async function startTui(
 		// 普通目录、分离的 HEAD 或不允许启动 Git 时省略分支。
 	}
 	const screen = new TuiMainScreen(terminal, true);
-	const conversation = new Container();
+	const conversation = new Conversation(secret, redact);
 	const status = new Text("正在启动", 0, 0);
 	// 粘贴内容可能包含控制序列。先处理完整输入，避免光标或横向滚动拆开密钥。
 	class PromptInput extends Input {
@@ -83,26 +86,22 @@ export async function startTui(
 		status.setText("空闲 · /help 帮助 · /exit 退出");
 		screen.requestRender();
 	}
-	let reply: Text | undefined;
-	let content = "";
-	const renderer = new CliRenderer(line, secret, (delta) => {
-		if (!reply) {
-			reply = new Text("", 0, 0);
-			conversation.addChild(reply);
-		}
-		content += delta;
-		reply.setText(`FishCode：${content}`);
-		screen.requestRender();
-	});
+	const renderer = new CliRenderer(line, secret);
 	const notices = createLineUi({ renderer, prompt: ready, report, close });
 	const ui: InteractionUi = {
 		show(output) {
+			if (output.kind === "ready") conversation.thinking.enabled = output.thinkingEnabled;
 			if (output.kind === "run_started") {
 				status.setText("运行中 · /cancel 取消");
 				line(`你：${output.prompt}`);
 				return;
 			}
-			if (output.kind === "session_opened" || output.kind === "session_created") conversation.clear();
+			if (output.kind === "session_opened" || output.kind === "session_created") conversation.open(output.sessionId);
+			if (output.kind === "session_opened") {
+				notices.show({ ...output, messages: null });
+				if (output.messages) conversation.transcript(output.messages);
+				return;
+			}
 			if (output.kind === "session_menu" || output.kind === "option_menu") {
 				selecting = true;
 				status.setText("等待选择");
@@ -112,12 +111,10 @@ export async function startTui(
 	};
 	const events: EventSink = {
 		async publish(event) {
-			if (event.type === "turn_start") {
-				reply = undefined;
-				content = "";
-			}
-			await renderer.publish(event);
-			if (event.type === "turn_end" && !content && event.payload.content) line(`FishCode：${event.payload.content}`);
+			conversation.accept(event);
+			if (event.type === "model_delta" || event.type === "model_end" || event.type === "turn_end")
+				screen.requestRender();
+			else await renderer.publish(event);
 		},
 	};
 	return {
@@ -133,7 +130,14 @@ export async function startTui(
 				if (selecting) void controller.submit("/cancel");
 			};
 			screen.addInputListener((data) => {
-				if (isKeyRelease(data) || !getKeybindings().matches(data, "tui.input.copy")) return;
+				if (isKeyRelease(data)) return;
+				if (matchesKey(data, DEFAULT_APP_KEYBINDINGS.toggleThinking)) {
+					const { thinking } = conversation;
+					if (thinking.enabled) thinking.expanded = !thinking.expanded;
+					screen.requestRender();
+					return { consume: true };
+				}
+				if (!getKeybindings().matches(data, "tui.input.copy")) return;
 				controller.interrupt();
 				return { consume: true };
 			});

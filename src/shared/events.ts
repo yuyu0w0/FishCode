@@ -14,12 +14,15 @@ interface EventPayloads {
 	turn_start: { readonly turnIndex: number };
 	turn_end: {
 		readonly turnIndex: number;
+		readonly requestId?: string;
 		readonly finishReason: ModelFinishReason | null;
-		/** 已提交的助手正文，供未收到流式增量的界面展示。 */
+		/** 已提交的回答，供界面补齐缺失的增量。 */
 		readonly content?: string;
+		readonly reasoningContent?: string;
 	};
 	model_delta: {
 		readonly requestId: string;
+		readonly purpose?: RequestPurpose;
 		readonly attemptId: string;
 		readonly channel: ModelDeltaChannel;
 		readonly text: string;

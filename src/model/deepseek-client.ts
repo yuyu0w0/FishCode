@@ -264,6 +264,7 @@ export class DeepSeekClient implements ModelClient {
 						payload: {
 							requestId: request.requestId,
 							attemptId,
+							purpose: request.purpose ?? "agent",
 							channel: "reasoningContent",
 							text: chunk.reasoningContent,
 						},
@@ -274,7 +275,13 @@ export class DeepSeekClient implements ModelClient {
 					content = (content ?? "") + chunk.content;
 					await emit({
 						type: "model_delta",
-						payload: { requestId: request.requestId, attemptId, channel: "content", text: chunk.content },
+						payload: {
+							requestId: request.requestId,
+							attemptId,
+							purpose: request.purpose ?? "agent",
+							channel: "content",
+							text: chunk.content,
+						},
 					});
 					checkAbort();
 				}
