@@ -13,6 +13,44 @@ beforeEach(async () => {
 	project = join(root, "project");
 	await mkdir(project);
 });
+
+it("@ 按名称模糊排序、限定目录、保留引用原文，跨重启不附带正文", async () => {
+	for (const dir of ["lib", "src/深 层"]) {
+		await mkdir(join(project, dir), { recursive: true });
+		await writeFile(join(project, dir, "FastBuffer.ts"), "不自动附加");
+	}
+	await writeFile(join(project, "fb.ts"), "");
+	await writeFile(join(project, "src/.gitignore"), "*.tmp\n");
+	await writeFile(join(project, "src/fb.tmp"), "");
+	const argv = ["--workspace", project];
+	const { screen, model, visible, exit } = await launchTui(root, [() => answer()], argv);
+	const id = screen.text.match(/已创建会话 (\S+)/u)?.[1];
+	if (!id) throw new Error("未创建会话");
+	const prompt = '请看 @"src/深 层/FastBuffer.ts" 保留 user@example.com';
+	try {
+		screen.send("请看 @fb");
+		await visible("lib/FastBuffer.ts");
+		expect(screen.text).toMatch(/→ fb.ts/);
+		expect(screen.text).not.toContain("fb.tmp");
+		screen.send("\x1b\x15请看 @src/fb");
+		await visible("src/深 层/FastBuffer.ts");
+		await vi.waitFor(() => expect(screen.text).not.toContain("lib/FastBuffer.ts"));
+		screen.send("\r 保留 user@example.com\r");
+		await visible("任务结束");
+		expect(model.requests[0]?.messages.at(-1)?.content).toBe(prompt);
+		expect(JSON.stringify(model.requests)).not.toContain("不自动附加");
+	} finally {
+		await exit();
+	}
+	const reopened = await launchTui(root, [() => answer()], [...argv, "--session", id]);
+	try {
+		reopened.screen.send("继续\r");
+		await reopened.visible("任务结束");
+		expect(reopened.model.requests[0]?.messages.map((m) => m.content)).toContain(prompt);
+	} finally {
+		await reopened.exit();
+	}
+}, 15000);
 afterEach(async () => {
 	await rm(root, { recursive: true, force: true });
 });

@@ -1,6 +1,6 @@
 import { readdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
-import type { AutocompleteProvider } from "@earendil-works/pi-tui";
+import { basename, join } from "node:path";
+import { type AutocompleteProvider, fuzzyFilter } from "@earendil-works/pi-tui";
 import ignore from "ignore";
 import { createWorkspace, type Workspace } from "../platform/workspace.ts";
 
@@ -37,7 +37,7 @@ async function list(workspace: Workspace, base: string, inherited: Rules[], sign
 	return { paths, rules };
 }
 
-async function candidates(workspace: Workspace, query: string, signal: AbortSignal) {
+async function candidates(workspace: Workspace, query: string, recursive: boolean, signal: AbortSignal) {
 	const parts = query.replaceAll("\\", "/").replace(/^\.\//, "").split("/");
 	const fragment = parts.pop()?.toLowerCase() ?? "";
 	let base = "";
@@ -46,6 +46,24 @@ async function candidates(workspace: Workspace, query: string, signal: AbortSign
 		base += `${part}/`;
 		if (!current.paths.includes(base)) return [];
 		current = await list(workspace, base, current.rules, signal);
+	}
+	if (recursive) {
+		const results: string[] = [];
+		const queue = [current];
+		for (const { paths, rules } of queue) {
+			for (const path of paths) {
+				signal.throwIfAborted();
+				results.push(path);
+				if (!path.endsWith("/")) continue;
+				try {
+					queue.push(await list(workspace, path, rules, signal));
+				} catch {
+					// 跳过搜索期间消失或不可访问的子目录。
+					signal.throwIfAborted();
+				}
+			}
+		}
+		return fuzzyFilter(results, fragment, (path) => basename(path)).slice(0, 20);
 	}
 	return current.paths
 		.filter((path) => path.slice(base.length).toLowerCase().startsWith(fragment))
@@ -57,18 +75,19 @@ export async function pathCompletion(root: string, redact: (text: string) => str
 	const workspace = await createWorkspace(root);
 	return {
 		async getSuggestions(lines, line, col, { force, signal }) {
-			if (!force) return null;
 			const text = lines[line]?.slice(0, col) ?? "";
-			const prefix = /(?:^|\s)("[^"]*|[^\s"]*)$/u.exec(text)?.[1];
+			const prefix = /(?:^|\s)(@?"[^"]*|[^\s"]*)$/u.exec(text)?.[1];
 			if (prefix === undefined) return null;
+			const reference = prefix.startsWith("@");
+			if (!reference && !force) return null;
 			try {
-				const paths = await candidates(workspace, prefix.replace(/^"/, ""), signal);
+				const paths = await candidates(workspace, prefix.replace(/^@?"?/, ""), reference, signal);
 				return {
 					prefix,
 					items: paths.map((path) => {
 						const literal = path.startsWith("@") ? `./${path}` : path;
 						const value = /\s/u.test(path) ? `"${literal}"` : literal;
-						return { value, label: redact(path) };
+						return { value: reference ? `@${value}` : value, label: redact(path) };
 					}),
 				};
 			} catch {
@@ -81,7 +100,7 @@ export async function pathCompletion(root: string, redact: (text: string) => str
 			const before = line.slice(0, cursorCol);
 			if (!before.endsWith(prefix)) return { lines, cursorLine, cursorCol };
 			const after = line.slice(cursorCol);
-			const suffix = prefix.startsWith('"') && after.startsWith('"') ? after.slice(1) : after;
+			const suffix = /^@?"/.test(prefix) && after.startsWith('"') ? after.slice(1) : after;
 			const next = before.slice(0, cursorCol - prefix.length) + value;
 			const updated = [...lines];
 			updated[cursorLine] = next + suffix;

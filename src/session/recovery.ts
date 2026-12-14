@@ -74,7 +74,7 @@ export function recoverRuns(
 }
 
 export function findContinuation(entries: readonly SessionEntry[], recovery: SessionRecovery) {
-	const runs = new Map<string, { rootId: string; prompt?: string; result?: RunResult }>();
+	const runs = new Map<string, { rootId: string; pathReferences: boolean; prompt?: string; result?: RunResult }>();
 	const lastByRoot = new Map<string, string>();
 	for (const entry of entries) {
 		const { runId } = entry;
@@ -82,7 +82,7 @@ export function findContinuation(entries: readonly SessionEntry[], recovery: Ses
 		if (entry.type === "run_start") {
 			const source = entry.payload.continuedFromRunId;
 			const rootId = (source && runs.get(source)?.rootId) || runId;
-			runs.set(runId, { rootId });
+			runs.set(runId, { rootId, pathReferences: entry.payload.pathReferences === true });
 			lastByRoot.set(rootId, runId);
 			continue;
 		}
@@ -103,15 +103,17 @@ export function findContinuation(entries: readonly SessionEntry[], recovery: Ses
 		if (prompt === undefined) continue;
 		const steers = recovery.unappliedSteers.filter((steer) => runs.get(steer.runId)?.rootId === run.rootId);
 		if (run.result?.stopReason === "model_stop" && !steers.length) continue;
-		const checks: ToolCall[] = [];
+		const checks: (ToolCall & { pathReferences: boolean })[] = [];
 		let calls: readonly ToolCall[] = [];
 		for (const entry of entries) {
-			if (!entry.runId || runs.get(entry.runId)?.rootId !== run.rootId || entry.type !== "message_committed") continue;
+			if (!entry.runId || entry.type !== "message_committed") continue;
+			const owner = runs.get(entry.runId);
+			if (owner?.rootId !== run.rootId) continue;
 			const { message, execution } = entry.payload;
 			if (message.role === "assistant") calls = message.toolCalls;
 			if (message.role === "tool" && (execution?.status === "unknown" || execution?.sideEffectStatus === "unknown")) {
 				const call = calls.find((call) => call.toolCallId === message.toolCallId);
-				if (call) checks.push(call);
+				if (call) checks.push({ ...call, pathReferences: owner.pathReferences });
 			}
 		}
 		const runIds = [...runs].filter(([, member]) => member.rootId === run.rootId).map(([id]) => id);

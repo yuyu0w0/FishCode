@@ -445,7 +445,11 @@ export class AgentLoop {
 			}
 			await append({
 				type: "run_start",
-				payload: { limits, ...(continuation ? { continuedFromRunId: continuation.fromRunId } : {}) },
+				payload: {
+					limits,
+					pathReferences: true,
+					...(continuation ? { continuedFromRunId: continuation.fromRunId } : {}),
+				},
 			});
 			runStarted = true;
 			publish({ type: "run_start", payload: { limits } });

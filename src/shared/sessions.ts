@@ -20,7 +20,12 @@ interface SessionEntryPayloads {
 		/** 工具的执行证据随消息保存在同一行；模型只接收 message。 */
 		readonly execution?: Omit<ToolResult, "toolCallId" | "content" | "finishedAt">;
 	};
-	run_start: { readonly limits: RunLimits; readonly continuedFromRunId?: string };
+	run_start: {
+		readonly limits: RunLimits;
+		readonly continuedFromRunId?: string;
+		/** 旧运行的文件参数以 @ 开头时仍表示字面文件名。 */
+		readonly pathReferences?: true;
+	};
 	run_end: { readonly result: RunResult };
 	steer_queued: { readonly steer: SteerMessage };
 	steer_applied: { readonly steerId: string; readonly messageId: string };

@@ -5,6 +5,7 @@ import type { ToolCall } from "../shared/messages.ts";
 import type { RunResult } from "../shared/runs.ts";
 import { runToolCall } from "../tool-runtime/prepare-call.ts";
 import type { ToolRegistry } from "../tool-runtime/registry.ts";
+import { fileToolPath } from "../tools/path-reference.ts";
 
 export const EFFORT_CHOICES = [...REASONING_EFFORTS, "off"] as const;
 
@@ -35,7 +36,7 @@ export function exitCode(result: RunResult): number {
 }
 
 export function verifyContinuation(
-	calls: readonly ToolCall[],
+	calls: readonly (ToolCall & { pathReferences: boolean })[],
 	workspace: Workspace,
 	registry: ToolRegistry,
 	context: Pick<AgentRunInput, "sessionId" | "workspaceRoot">,
@@ -58,7 +59,8 @@ export function verifyContinuation(
 			if (typeof args !== "object" || args === null || !("path" in args) || typeof args.path !== "string") {
 				throw new Error(`无法核查上次 ${call.toolName}，缺少文件路径`);
 			}
-			const file = await workspace.resolveFile(args.path, "write");
+			const target = call.pathReferences ? fileToolPath(args.path) : args.path;
+			const file = await workspace.resolveFile(target, "write");
 			if (paths.has(file.path)) continue;
 			paths.add(file.path);
 			if (!file.exists) {
@@ -67,7 +69,7 @@ export function verifyContinuation(
 			}
 			const result = await runToolCall(
 				registry,
-				{ toolCallId: call.toolCallId, toolName: "read", argumentsJson: JSON.stringify({ path: args.path }) },
+				{ toolCallId: call.toolCallId, toolName: "read", argumentsJson: JSON.stringify({ path: file.path }) },
 				{ ...context, runId, signal },
 			);
 			signal.throwIfAborted();

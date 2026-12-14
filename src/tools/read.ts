@@ -3,6 +3,7 @@ import { TOOLS_DEFAULTS, type ToolsConfig } from "../config/defaults.ts";
 import { limitOutput } from "../platform/output-limit.ts";
 import { WorkspacePathError } from "../platform/workspace.ts";
 import type { ToolDefinition, ToolExecutionOutput } from "../shared/tools.ts";
+import { fileToolPath } from "./path-reference.ts";
 
 const READ_BLOCK_BYTES = 8192;
 const parametersSchema = Type.Object(
@@ -102,7 +103,8 @@ export function createReadTool(
 		parametersSchema,
 		executionMode: "parallel",
 		readOnly: true,
-		async execute({ path, offset = 1, limit = defaultLines }, { signal }): Promise<ToolExecutionOutput> {
+		async execute({ path: input, offset = 1, limit = defaultLines }, { signal }): Promise<ToolExecutionOutput> {
+			const path = fileToolPath(input);
 			try {
 				signal.throwIfAborted();
 				const file = await files.openRead(path, signal);
