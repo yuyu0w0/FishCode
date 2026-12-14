@@ -180,6 +180,8 @@ export class Conversation extends Container {
 			card.start(toolName, target);
 			this.activeTools.set(toolCallId, card);
 			this.addChild(card);
+		} else if (event.type === "tool_update") {
+			this.activeTools.get(event.payload.toolCallId)?.preview(event.payload.content);
 		} else if (event.type === "tool_end") {
 			const { result } = event.payload;
 			const active = this.activeTools.get(result.toolCallId);

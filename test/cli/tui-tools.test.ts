@@ -8,6 +8,87 @@ let root: string;
 beforeEach(async () => {
 	root = await mkdtemp(join(tmpdir(), "fish-tools-"));
 });
+afterEach(async () => {
+	await rm(root, { recursive: true, force: true });
+});
+
+it("无输出命令和超限日志各自展示，默认只保留末尾，展开后能回看", async () => {
+	const { screen, visible, exit } = await launchTui(root, [
+		batch(["bash", { command: "true" }], ["bash", { command: "printf 'row%04d\\n' {1..2010}" }]),
+		() => answer(),
+	]);
+	try {
+		screen.send("日志\r");
+		await visible("任务结束");
+		expect(screen.text).toContain("Bash true · 成功 · 退出码 0");
+		expect(screen.text).toContain("输出已截断");
+		expect(screen.text).toContain("row2010");
+		expect(screen.text).not.toContain("row1011");
+		const log = screen.text.replace(/ *\n/g, "").match(/完整日志：(.+?\.log)/u)?.[1];
+		if (!log) throw new Error("缺少完整日志");
+		try {
+			const content = await readFile(log, "utf8");
+			expect(content.startsWith("row0001\n")).toBe(true);
+			expect(content.endsWith("row2010\n")).toBe(true);
+		} finally {
+			await rm(log);
+		}
+		screen.key("\x0f");
+		await visible("row1999");
+		screen.key("\x0f");
+		await visible("Ctrl+O 展开");
+	} finally {
+		await exit();
+	}
+}, 20000);
+
+it.each(["取消", "超时"])(
+	"Bash %s 时展示停止原因并保留未知副作用",
+	async (action) => {
+		const { screen, visible, exit } = await launchTui(root, [
+			batch(["bash", { command: "printf 'started%s' now; sleep 10", timeout: action === "超时" ? 1 : 15 }]),
+		]);
+		try {
+			screen.send("检查\r");
+			if (action === "取消") {
+				await visible("startednow");
+				screen.key("\x03");
+			}
+			await visible("任务结束");
+			expect(screen.text).toContain(action === "取消" ? "Bash 命令已取消" : "Bash 命令超时");
+			expect(screen.text.replace(/ *\n/g, "")).toContain("副作用未知");
+		} finally {
+			await exit();
+		}
+	},
+	20000,
+);
+
+it("Bash 末尾预览覆盖旧预览，保留编辑并显示实际退出码", async () => {
+	const command = [
+		"printf '%s\\n' offline-key; printf 'phase%s\\n' 1",
+		"while [ ! -f second ]; do sleep 0.05; done",
+		"sleep 0.15; printf 'phase%s\\n' 2",
+		"while [ ! -f release ]; do sleep 0.05; done; exit 9",
+	].join("\n");
+	const { screen, visible, exit } = await launchTui(root, [batch(["bash", { command, timeout: 12 }]), () => answer()]);
+	try {
+		screen.send("执行\r");
+		await visible("phase1");
+		expect(screen.text).toContain("Bash printf");
+		screen.send("草稿");
+		await writeFile(join(root, "second"), "");
+		await visible("phase2");
+		expect(screen.text.match(/phase1/g)).toHaveLength(1);
+		expect(screen.text).toContain("草稿");
+		await writeFile(join(root, "release"), "");
+		await visible("任务结束");
+		expect(screen.text).toMatch(/失败 · 退出码 9 · 耗时 \d+ ms/);
+		expect(screen.output).not.toContain("offline-key");
+	} finally {
+		await exit();
+	}
+}, 20000);
 
 it("超出预算时只有结束事件，未启动的写入不显示为已创建", async () => {
 	await mkdir(join(root, "state"));
@@ -23,10 +104,6 @@ it("超出预算时只有结束事件，未启动的写入不显示为已创建"
 		await exit();
 	}
 });
-afterEach(async () => {
-	await rm(root, { recursive: true, force: true });
-});
-
 function batch(...calls: [string, object][]) {
 	const response = answer("");
 	const toolCalls = calls.map(([toolName, args], index) => ({

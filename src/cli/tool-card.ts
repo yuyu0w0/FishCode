@@ -16,6 +16,7 @@ export class ToolCard implements Component {
 	private readonly body = new Text("", 0, 0);
 	private target: string | undefined;
 	private label = "";
+	private tail = false;
 
 	constructor(display: { expanded: boolean }, redact: (text: string) => string) {
 		this.display = display;
@@ -23,9 +24,21 @@ export class ToolCard implements Component {
 	}
 
 	start(name: string, target?: string) {
-		this.target = target;
-		this.label = title(name, target);
+		this.tail = name === "bash";
+		const safe = target && this.redact(target);
+		this.target =
+			this.tail && safe
+				? safe
+						.trim()
+						.replace(/\s+/gu, " ")
+						.replace(/^(.{100}).+$/u, "$1…")
+				: safe;
+		this.label = title(name, this.target);
 		this.header.setText(this.redact(`${this.label} · 执行中`));
+	}
+
+	preview(content: string) {
+		this.body.setText(this.redact(content.trimEnd()));
 	}
 
 	missing() {
@@ -37,7 +50,17 @@ export class ToolCard implements Component {
 		const path = typeof details?.path === "string" ? details.path : undefined;
 		const parts = [title(toolName, path ?? this.target), states[status]];
 		let body = content;
-		if (status === "success" && details) {
+		let log = "";
+		if (toolName === "bash" && typeof details?.output === "string") {
+			this.tail = true;
+			const { exitCode, durationMs, truncated, logPath, logComplete } = details;
+			if (typeof exitCode === "number") parts.push(`退出码 ${exitCode}`);
+			if (typeof durationMs === "number") parts.push(`耗时 ${Math.round(durationMs)} ms`);
+			if (result.error && result.error.message !== `Bash 退出码 ${exitCode}`) parts.push(result.error.message);
+			if (truncated) parts.push("输出已截断");
+			if (typeof logPath === "string") log = `\n${logComplete ? "完整日志" : "部分日志"}：${logPath}`;
+			body = details.output;
+		} else if (status === "success" && details) {
 			if (toolName === "read") {
 				const { startLine, endLine } = details;
 				if (typeof startLine === "number" && typeof endLine === "number") parts.push(`第 ${startLine}–${endLine} 行`);
@@ -52,8 +75,8 @@ export class ToolCard implements Component {
 			}
 		}
 		parts.push(effects[sideEffectStatus]);
-		this.header.setText(this.redact(parts.join(" · ")));
-		this.body.setText(this.redact(body.trimEnd()));
+		this.header.setText(this.redact(parts.join(" · ") + log));
+		this.preview(body);
 	}
 
 	invalidate() {
@@ -66,6 +89,7 @@ export class ToolCard implements Component {
 		const body = this.body.render(width);
 		if (body.length <= previewLines) return [...lines, ...body];
 		const hint = new Text(this.display.expanded ? "Ctrl+O 折叠" : "Ctrl+O 展开", 0, 0);
-		return [...lines, ...(this.display.expanded ? body : body.slice(0, previewLines)), ...hint.render(width)];
+		const preview = this.tail ? body.slice(-previewLines) : body.slice(0, previewLines);
+		return [...lines, ...(this.display.expanded ? body : preview), ...hint.render(width)];
 	}
 }

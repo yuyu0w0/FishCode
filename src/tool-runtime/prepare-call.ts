@@ -128,7 +128,11 @@ export function prepareToolCall(registry: ToolRegistry, call: ToolCall): ToolPre
 /** 只投影展示需要的字段，不转发写入正文和编辑参数。 */
 function startSummary({ toolName, toolCallId, arguments: args }: PreparedToolCall) {
 	const identity = { toolCallId, toolName };
-	if (!args || typeof args !== "object" || !("path" in args) || typeof args.path !== "string") return identity;
+	if (!args || typeof args !== "object") return identity;
+	if (toolName === "bash" && "command" in args && typeof args.command === "string") {
+		return { ...identity, target: args.command };
+	}
+	if (!("path" in args) || typeof args.path !== "string") return identity;
 	if (toolName !== "read") return { ...identity, target: args.path };
 	const offset = "offset" in args && typeof args.offset === "number" ? args.offset : 1;
 	const limit = "limit" in args && typeof args.limit === "number" ? `，最多 ${args.limit} 行` : "";
