@@ -13,6 +13,7 @@ import { JsonlStore } from "../../src/session/jsonl-store.ts";
 import type { SessionEntry } from "../../src/shared/sessions.ts";
 import { ScriptedModel } from "../helpers/scripted-model.ts";
 import { SimulatedTerminal } from "../helpers/simulated-terminal.ts";
+import { pause } from "../helpers/tui-cli.ts";
 
 let root: string;
 let state: string;
@@ -286,6 +287,118 @@ it("TUI 在模型只返回完整回复时也能看到答案，重新打开后内
 		} finally {
 			await exitTui(screen, cli);
 		}
+	}
+});
+
+it("工具结果提交后，下一轮主请求等待期间能看到本地占用和本次累计用量", async () => {
+	await writeFile(join(root, "payload.txt"), "a".repeat(10000));
+	const gate = pause();
+	const model = new ScriptedModel([
+		() => ({
+			...answer,
+			finishReason: "tool_calls",
+			message: {
+				...answer.message,
+				messageId: "read-request",
+				toolCalls: [{ toolCallId: "read", toolName: "read", argumentsJson: '{"path":"payload.txt"}' }],
+			},
+			usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120, cacheHitTokens: 0, cacheMissTokens: 100 },
+			usageIncomplete: false,
+		}),
+		async () => {
+			await gate.wait;
+			return { ...answer, usage: { ...answer.usage, inputTokens: 200 } };
+		},
+	]);
+	const screen = new SimulatedTerminal();
+	const cli = launch([], model, {}, { tuiTerminal: screen });
+	const used = () => Number(/预计已用 ([\d.]+)%/.exec(screen.text)?.[1]);
+	try {
+		await vi.waitFor(() => expect(screen.text).toContain("空闲"));
+		const initial = used();
+		screen.send("检查文件\r");
+		await vi.waitFor(() => expect(model.requests).toHaveLength(2));
+		await vi.waitFor(() => expect(used()).toBeGreaterThan(initial + 12));
+		expect(screen.text).toContain("本次输入 100 · 输出 20 token");
+		gate.release();
+		await vi.waitFor(() => expect(screen.text).toContain("本次输入 300 · 输出 20 token（不完整）"));
+	} finally {
+		gate.release();
+		await exitTui(screen, cli);
+	}
+});
+
+it("TUI 底栏按有效思考模式刷新预算，累计用量每次运行重新计数", async () => {
+	const screen = new SimulatedTerminal();
+	const model = new ScriptedModel([
+		() => ({
+			...answer,
+			usage: { inputTokens: 1200, outputTokens: 40, totalTokens: 1240, cacheHitTokens: 900, cacheMissTokens: 300 },
+			usageIncomplete: false,
+		}),
+		() => ({ ...answer, message: { ...answer.message, messageId: "second" } }),
+	]);
+	const cli = launch(
+		[],
+		model,
+		{
+			DEEPSEEK_MODEL: "deepseek-flash",
+			DEEPSEEK_CONTEXT_WINDOW: "200000",
+			DEEPSEEK_MAX_OUTPUT_TOKENS: undefined,
+		},
+		{ tuiTerminal: screen },
+	);
+	const visible = (text: string) => vi.waitFor(() => expect(screen.text).toContain(text));
+	try {
+		await visible("deepseek-flash · 思考 off");
+		const used = () => Number(/预计已用 ([\d.]+)%/.exec(screen.text)?.[1]);
+		const initial = used();
+		expect(initial).toBeGreaterThan(0);
+		screen.send("/effort max\r");
+		await visible("deepseek-flash · 思考 max");
+		expect(used()).toBeGreaterThan(initial);
+		screen.send("第一轮\r");
+		await visible("本次输入 1,200 · 输出 40 token");
+		await visible("空闲");
+		screen.send("/context\r");
+		await visible("输入缓存命中 900 token · 未命中 300 token");
+		await visible("/ 66,880 token");
+		screen.send("第二轮\r");
+		await vi.waitFor(() => expect(screen.text.match(/任务结束 model_stop/g)).toHaveLength(2));
+		expect(screen.text).toContain("本次用量未知");
+		expect(screen.text).not.toContain("本次输入 1,200");
+		expect(model.requests).toHaveLength(2);
+	} finally {
+		await exitTui(screen, cli);
+	}
+});
+
+it("TUI 用方向键确认模型和推理强度，下一次请求采用所选值", async () => {
+	const screen = new SimulatedTerminal();
+	const model = new ScriptedModel([() => answer]);
+	const cli = launch(
+		[],
+		model,
+		{ DEEPSEEK_CONTEXT_WINDOW: "200000", DEEPSEEK_MODEL: "deepseek-flash" },
+		{ tuiTerminal: screen },
+	);
+	try {
+		await vi.waitFor(() => expect(screen.text).toContain("空闲"));
+		screen.send("/model\r");
+		await vi.waitFor(() => expect(screen.text).toContain("选择模型"));
+		screen.key("\x1b[B");
+		screen.key("\r");
+		await vi.waitFor(() => expect(screen.text).toContain("模型已设为 deepseek-v4-pro"));
+		screen.send("/effort\r");
+		await vi.waitFor(() => expect(screen.text).toContain("选择推理强度"));
+		screen.key("\x1b[A");
+		screen.key("\r");
+		await vi.waitFor(() => expect(screen.text).toContain("推理强度已设为 max"));
+		screen.send("试运行\r");
+		await vi.waitFor(() => expect(screen.text).toContain("任务结束 model_stop"));
+		expect(model.requests).toMatchObject([{ model: "deepseek-v4-pro", thinking: "enabled", reasoningEffort: "max" }]);
+	} finally {
+		await exitTui(screen, cli);
 	}
 });
 
@@ -726,6 +839,74 @@ it("选择模型和推理强度后使用新选项计算预算并发送任务", a
 	).toEqual(["检查设置", "关闭后再问"]);
 });
 
+it("关闭思考后跨工作区重启保留偏好和其他设置，重新开启沿用最后的有效强度", async () => {
+	const other = join(root, "other");
+	await mkdir(other);
+	await mkdir(state);
+	const settings = join(state, "settings.json");
+	await writeFile(settings, JSON.stringify({ schemaVersion: 1, model: { maxRetries: 0 }, run: { maxTurns: 3 } }));
+	const env = {
+		DEEPSEEK_MODEL: undefined,
+		DEEPSEEK_THINKING: undefined,
+		DEEPSEEK_REASONING_EFFORT: undefined,
+		DEEPSEEK_CONTEXT_WINDOW: "200000",
+	};
+	const model = new ScriptedModel([() => answer, () => answer]);
+	const cli = launch(["--no-tui"], model, env);
+	cli.input.end("/model deepseek-v4-pro\n/effort max\n/effort off\n/effort invalid\n");
+	expect(await cli.result).toBe(0);
+	expect(await launch(["--prompt", "跨项目"], model, env, { cwd: other }).result).toBe(0);
+	expect(model.requests[0]).toMatchObject({ model: "deepseek-v4-pro", thinking: "disabled", reasoningEffort: "max" });
+	const saved: unknown = JSON.parse(await readFile(settings, "utf8"));
+	expect(saved).toEqual({
+		schemaVersion: 1,
+		model: { maxRetries: 0, model: "deepseek-v4-pro", thinking: "disabled", reasoningEffort: "max" },
+		run: { maxTurns: 3 },
+	});
+	expect(await launch(["--prompt", "重启思考"], model, { ...env, DEEPSEEK_THINKING: "enabled" }).result).toBe(0);
+	expect(model.requests[1]).toMatchObject({ thinking: "enabled", reasoningEffort: "max" });
+});
+
+it("进程环境和用户 .env 按字段覆盖全局偏好，切换时说明重启后的值", async () => {
+	await mkdir(state);
+	await writeFile(join(state, ".env"), "DEEPSEEK_MODEL=deepseek-v4-pro\nDEEPSEEK_REASONING_EFFORT=low\n");
+	const env = {
+		DEEPSEEK_MODEL: "deepseek-flash",
+		DEEPSEEK_THINKING: undefined,
+		DEEPSEEK_REASONING_EFFORT: undefined,
+		DEEPSEEK_CONTEXT_WINDOW: "200000",
+	};
+	const model = new ScriptedModel([() => answer, () => answer]);
+	const cli = launch([], model, env);
+	cli.input.end("/model 2\n/effort max\n本次\n");
+	expect(await cli.result).toBe(0);
+	expect(cli.output()).toMatch(/重启.*环境变量 DEEPSEEK_MODEL.*deepseek-flash/);
+	expect(cli.output()).toMatch(/重启.*\.env.*DEEPSEEK_REASONING_EFFORT.*low/);
+	expect(await launch(["--prompt", "重启"], model, env).result).toBe(0);
+	expect(model.requests).toMatchObject([
+		{ model: "deepseek-v4-pro", thinking: "enabled", reasoningEffort: "max" },
+		{ model: "deepseek-flash", thinking: "enabled", reasoningEffort: "low" },
+	]);
+});
+
+it("菜单保存失败说明原因，保留本进程选择和外部修改的文件", async () => {
+	const model = new ScriptedModel([() => answer]);
+	const cli = launch([], model);
+	try {
+		cli.input.write("/model\n");
+		await vi.waitFor(() => expect(cli.output()).toContain("选择模型"));
+		const path = join(state, "settings.json");
+		await writeFile(path, "{bad");
+		cli.input.end("2\n检查切换\n");
+		expect(await cli.result).toBe(0);
+		expect(cli.output()).toMatch(/保存失败.*本进程.*不是有效 JSON/);
+		expect(model.requests[0]?.model).toBe("deepseek-v4-pro");
+		expect(await readFile(path, "utf8")).toBe("{bad");
+	} finally {
+		cli.input.end();
+	}
+});
+
 it("取消模型菜单和拒绝超预算的推理强度时保留当前设置", async () => {
 	const model = new ScriptedModel([() => answer]);
 	const cli = launch([], model, { DEEPSEEK_MODEL: "deepseek-flash", DEEPSEEK_MAX_OUTPUT_TOKENS: undefined });
@@ -734,8 +915,9 @@ it("取消模型菜单和拒绝超预算的推理强度时保留当前设置", a
 		await vi.waitFor(() => expect(cli.output()).toContain("2. deepseek-v4-pro"));
 		cli.input.write("/cancel\n");
 		await vi.waitFor(() => expect(cli.output()).toContain("已取消选择"));
-		cli.input.write("/effort max\n");
+		cli.input.write("/effort\nmax\n");
 		await vi.waitFor(() => expect(cli.output()).toContain("输入预算必须大于零"));
+		await expect(readFile(join(state, "settings.json"))).rejects.toMatchObject({ code: "ENOENT" });
 		expect(model.requests).toHaveLength(0);
 		cli.input.write("保持原设置\n");
 		await vi.waitFor(() => expect(cli.output()).toContain("任务结束 model_stop"));

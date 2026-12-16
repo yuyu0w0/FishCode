@@ -7,6 +7,19 @@ import type { SessionRecovery } from "../shared/sessions.ts";
 const tokenFormat = new Intl.NumberFormat("en-US");
 const percentFormat = new Intl.NumberFormat("en-US", { style: "percent", maximumFractionDigits: 1 });
 
+export function formatRunUsage(result: Pick<RunResult, "usage" | "usageIncomplete">) {
+	const { inputTokens, outputTokens } = result.usage;
+	if (inputTokens === null && outputTokens === null) return "本次用量未知";
+	const show = (tokens: number | null) => (tokens === null ? "未知" : tokenFormat.format(tokens));
+	const partial = result.usageIncomplete || inputTokens === null || outputTokens === null;
+	return `本次输入 ${show(inputTokens)} · 输出 ${show(outputTokens)} token${partial ? "（不完整）" : ""}`;
+}
+
+export function formatBudget(estimated: number, budget: number) {
+	const percent = percentFormat.format(estimated / budget);
+	return `输入预算预计已用 ${percent}${estimated > budget ? "（超预算）" : ""}`;
+}
+
 export function terminalText(text: string): string {
 	return stripVTControlCharacters(text).replace(/\p{Cc}/gu, (character) =>
 		character === "\n" || character === "\t" ? character : "",
@@ -136,7 +149,7 @@ export class CliRenderer {
 				this.line("正在压缩上下文");
 				break;
 			case "compaction_end":
-				this.line(event.payload.error ? `压缩结束，${event.payload.error.message}` : "上下文压缩完成");
+				this.line(event.payload.error ? `上下文压缩失败，${event.payload.error.message}` : "上下文压缩完成");
 				break;
 			case "run_end":
 				this.finish(event.payload.result);

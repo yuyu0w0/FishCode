@@ -1,4 +1,5 @@
-import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseEnv } from "node:util";
@@ -14,6 +15,7 @@ import {
 	MAX_OUTPUT_TOKENS_LIMIT,
 	MAX_TIMEOUT_MS,
 	MODEL_DEFAULTS,
+	type ModelPreferences,
 	REASONING_EFFORTS,
 	type ResolvedConfig,
 	RUN_DEFAULTS,
@@ -108,9 +110,8 @@ export function resolveStateRoot(env: ConfigEnvironment, cwd = process.cwd()): s
 	return resolve(cwd, env.FISHCODE_HOME?.trim() || join(homedir(), DEFAULT_STATE_DIRECTORY_NAME));
 }
 
-export async function loadConfig(env: ConfigEnvironment, configPath?: string): Promise<ResolvedConfig> {
-	const path = configPath ?? join(resolveStateRoot(env), "settings.json");
-	const raw = await readOptional(path, configPath !== undefined);
+async function readSettings(path: string, required = false) {
+	const raw = await readOptional(path, required);
 	let settings: unknown = {};
 	if (raw !== undefined) {
 		try {
@@ -123,6 +124,28 @@ export async function loadConfig(env: ConfigEnvironment, configPath?: string): P
 		const field = settingsSchema.Errors(settings)[0]?.instancePath || "/";
 		configError(`settings.json 配置无效，字段 ${field}`);
 	}
+	return settings;
+}
+
+/** 只合并用户刚选的字段，避免把密钥和临时环境覆盖写入全局设置。 */
+export async function saveModelPreferences(root: string, changes: Partial<ModelPreferences>) {
+	const path = join(root, "settings.json");
+	const settings = await readSettings(path);
+	const next = { ...settings, model: { ...settings.model, ...changes } };
+	if (!settingsSchema.Check(next)) configError("模型偏好无效");
+	const pending = join(root, `settings.${randomUUID()}.tmp`);
+	try {
+		await writeFile(pending, `${JSON.stringify(next, null, 2)}\n`, { flag: "wx", mode: 0o600 });
+		await rename(pending, path);
+	} catch (error) {
+		await rm(pending, { force: true }).catch(() => {});
+		throw error;
+	}
+}
+
+export async function loadConfig(env: ConfigEnvironment, configPath?: string): Promise<ResolvedConfig> {
+	const path = configPath ?? join(resolveStateRoot(env), "settings.json");
+	const settings = await readSettings(path, configPath !== undefined);
 	const dotenvPath = join(dirname(path), ".env");
 	const dotenv = await readOptional(dotenvPath);
 	const fileEnv = parseEnv(dotenv ?? "");
@@ -193,5 +216,15 @@ export async function loadConfig(env: ConfigEnvironment, configPath?: string): P
 		configError("主请求输入预算必须大于零，请检查窗口、输出上限和安全余量");
 	if (model.contextWindow - context.summaryMaxOutputTokens - context.contextSafetyMarginTokens <= 0)
 		configError("摘要输入预算必须大于零，请检查窗口、摘要输出上限和安全余量");
-	return merged;
+	const preferenceOverrides: ResolvedConfig["preferenceOverrides"][number][] = [];
+	for (const [field, name] of [
+		["model", "DEEPSEEK_MODEL"],
+		["thinking", "DEEPSEEK_THINKING"],
+		["reasoningEffort", "DEEPSEEK_REASONING_EFFORT"],
+	] as const) {
+		if (get(name) === undefined) continue;
+		const source = env[name] === undefined ? "用户 .env" : "进程环境变量";
+		preferenceOverrides.push({ field, source: `${source} ${name}`, value: model[field] });
+	}
+	return { ...merged, preferenceOverrides };
 }

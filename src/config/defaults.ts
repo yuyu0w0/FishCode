@@ -26,6 +26,8 @@ export interface ModelConfig {
 	readonly reasoningEffort: ReasoningEffort;
 }
 
+export type ModelPreferences = Pick<ModelConfig, "model" | "thinking" | "reasoningEffort">;
+
 export interface ToolsConfig {
 	readonly maxConcurrency: number;
 	readonly readDefaultLines: number;
@@ -44,6 +46,7 @@ export interface ContextConfig {
 
 export interface ResolvedConfig {
 	readonly model: ModelConfig;
+	readonly preferenceOverrides: readonly { field: keyof ModelPreferences; source: string; value: string }[];
 	readonly tools: ToolsConfig;
 	readonly run: RunLimits;
 	readonly context: ContextConfig;

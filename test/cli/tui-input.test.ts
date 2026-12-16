@@ -15,6 +15,12 @@ afterEach(async () => {
 	await rm(root, { recursive: true, force: true });
 });
 
+function lastEditorLine(text: string) {
+	const rows = text.split("\n");
+	const bottom = rows.findLastIndex((row) => /^─+$/u.test(row.trim()));
+	return rows[bottom - 1]?.trim();
+}
+
 async function launch(steps: ModelStep[] = [() => answer()]) {
 	const { screen, model, visible, result } = await launchTui(root, steps);
 	const store = new JsonlStore(join(root, "state"));
@@ -83,9 +89,9 @@ it("上下键在多行边界浏览最近 100 条输入，去除相邻重复并�
 	screen.send("保留测试\n末行");
 	screen.key("\x1b[A");
 	screen.key("\x1b[A");
-	await vi.waitFor(() => expect(screen.text.trimEnd().split("\n").at(-2)?.trim()).toBe("要求101"));
+	await vi.waitFor(() => expect(lastEditorLine(screen.text)).toBe("要求101"));
 	for (let i = 0; i < 103; i++) screen.key("\x1b[A");
-	await vi.waitFor(() => expect(screen.text.trimEnd().split("\n").at(-2)?.trim()).toBe("要求2"));
+	await vi.waitFor(() => expect(lastEditorLine(screen.text)).toBe("要求2"));
 	for (let i = 0; i < 100; i++) screen.key("\x1b[B");
 	screen.send("原\r");
 	await visible("已收到草稿");
@@ -199,6 +205,37 @@ it.each(["\x03", "/cancel\r"])(
 	15000,
 );
 
+it("压缩失败保留原预算占用和摘要用量，查询不重试或冒充主请求", async () => {
+	await mkdir(join(root, "state"));
+	await writeFile(
+		join(root, "state", "settings.json"),
+		JSON.stringify({ model: { contextWindow: 16000, maxOutputTokens: 8000 }, context: { keepRecentTokens: 0 } }),
+	);
+	const { screen, visible, exit, model } = await launchTui(root, [
+		() => answer("已完成", "长".repeat(13000)),
+		() => ({
+			...answer("无效摘要"),
+			usage: { inputTokens: 8100, outputTokens: 3, totalTokens: 8103, cacheHitTokens: 0, cacheMissTokens: 8100 },
+			usageIncomplete: false,
+		}),
+	]);
+	try {
+		screen.send("旧问题\r");
+		await visible("任务结束 model_stop");
+		screen.send("新问题\r");
+		await visible("上下文压缩失败");
+		await visible("任务结束 context_error");
+		await visible("本次输入 8,100 · 输出 3 token");
+		expect(screen.text).toContain("超预算");
+		screen.send("/context\r");
+		await visible("预计剩余上下文 0 / 5,952 token（0%）（超预算）");
+		expect(screen.text).not.toContain("API 实测");
+		expect(model.requests.map((request) => request.purpose)).toEqual(["agent", "summary"]);
+	} finally {
+		await exit();
+	}
+}, 15000);
+
 it("压缩期间接收补充，写入检查点后仅在下一次主请求应用", async () => {
 	await mkdir(join(root, "state"));
 	await writeFile(
@@ -209,6 +246,7 @@ it("压缩期间接收补充，写入检查点后仅在下一次主请求应用"
 		}),
 	);
 	const gate = pause();
+	const main = pause();
 	const { screen, model, visible, result, entries } = await launch([
 		() => {
 			const first = answer("第一轮回答");
@@ -216,20 +254,39 @@ it("压缩期间接收补充，写入检查点后仅在下一次主请求应用"
 		},
 		async () => {
 			await gate.wait;
-			return answer(SUMMARY_SECTIONS.map(([title]) => `## ${title}\n无`).join("\n"));
+			return {
+				...answer(SUMMARY_SECTIONS.map(([title]) => `## ${title}\n无`).join("\n")),
+				usage: { inputTokens: 8000, outputTokens: 50, totalTokens: 8050, cacheHitTokens: 0, cacheMissTokens: 8000 },
+				usageIncomplete: false,
+			};
 		},
-		() => answer("压缩后完成"),
+		async () => {
+			await main.wait;
+			return {
+				...answer("压缩后完成"),
+				usage: { inputTokens: 1600, outputTokens: 20, totalTokens: 1620, cacheHitTokens: 600, cacheMissTokens: 1000 },
+				usageIncomplete: false,
+			};
+		},
 	]);
 	try {
 		screen.send("旧问题\r");
 		await visible("任务结束 model_stop");
+		await visible("超预算");
 		screen.send("新问题\r");
 		await visible("正在压缩上下文");
 		screen.send("保留接口\r");
 		await visible("待应用：保留接口");
 		gate.release();
+		await visible("上下文压缩完成");
+		await visible("本次输入 8,000 · 输出 50 token");
+		expect(screen.text).not.toContain("超预算");
+		main.release();
 		await visible("压缩后完成");
 		await visible("空闲");
+		await visible("本次输入 9,600 · 输出 70 token");
+		screen.send("/context\r");
+		await visible("输入 1,600 token · 输出 20 token · 合计 1,620 token");
 		expect(model.requests.map((r) => r.purpose)).toEqual(["agent", "summary", "agent"]);
 		expect(model.requests[2]?.messages.slice(-2).map((m) => m.content)).toEqual(["新问题", "保留接口"]);
 		expect(screen.text.match(/保留接口/g)).toHaveLength(1);
@@ -238,6 +295,7 @@ it("压缩期间接收补充，写入检查点后仅在下一次主请求应用"
 		).toEqual(["context_checkpoint", "steer_applied"]);
 	} finally {
 		gate.release();
+		main.release();
 		screen.send("/exit\r");
 		expect(await result).toBe(0);
 	}
@@ -349,7 +407,7 @@ it("紧接补充的 Ctrl+C 仍按输入顺序处理，切换会话隔离草稿�
 		screen.send(`${id}\r`);
 		await visible("未提交草稿：原会话草稿");
 		screen.key("\x1b[A");
-		await vi.waitFor(() => expect(screen.text.trimEnd().split("\n").at(-2)?.trim()).toBe("原会话草稿"));
+		await vi.waitFor(() => expect(lastEditorLine(screen.text)).toBe("原会话草稿"));
 	} finally {
 		gate.release();
 		screen.send("\x15/exit\r");

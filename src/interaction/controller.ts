@@ -1,11 +1,12 @@
 ﻿import { randomUUID } from "node:crypto";
 import { relative } from "node:path";
 import type { AgentLoop, AgentRunInput } from "../agent/agent-loop.ts";
-import { DEEPSEEK_MODELS } from "../config/defaults.ts";
+import { DEEPSEEK_MODELS, type ModelPreferences, type ResolvedConfig } from "../config/defaults.ts";
 import type { DefaultContextManager } from "../context/manager.ts";
 import type { Workspace } from "../platform/workspace.ts";
 import type { JsonlStore } from "../session/jsonl-store.ts";
 import type { SessionManager } from "../session/session-manager.ts";
+import type { ContextResult, HistorySnapshot } from "../shared/context.ts";
 import type { Message, TokenUsage } from "../shared/messages.ts";
 import type { RunResult, SteerMessage } from "../shared/runs.ts";
 import type { SessionRecovery } from "../shared/sessions.ts";
@@ -13,7 +14,7 @@ import type { ToolRegistry } from "../tool-runtime/registry.ts";
 import { COMMAND_HELP, EFFORT_CHOICES, exitCode, verifyContinuation } from "./commands.ts";
 
 export type SessionList = Awaited<ReturnType<JsonlStore["listSessions"]>>;
-export type ModelOptions = NonNullable<AgentRunInput["modelOptions"]>;
+export type ModelOptions = ModelPreferences & NonNullable<AgentRunInput["modelOptions"]>;
 export type ModelSelectionKind = "model" | "effort";
 
 /** 控制层返回给界面的结构化信息。界面自行决定如何排版、聚焦和展示。 */
@@ -53,8 +54,11 @@ export type InteractionOutput =
 	/** 用户要求退出，界面应停止采集输入。 */
 	| { readonly kind: "exit" };
 
+export type Budget = Pick<ContextResult, "estimatedInputTokens" | "inputBudgetTokens">;
+
 export interface InteractionUi {
 	show(output: InteractionOutput): void;
+	showBudget?(options: ModelOptions, budget: Budget): void;
 }
 
 type Draft = SteerMessage & { readonly runId: string | null };
@@ -75,7 +79,9 @@ export interface InteractionDeps {
 	readonly modelTools: Parameters<DefaultContextManager["inspect"]>[1]["tools"];
 	readonly modelOptions: ModelOptions;
 	/** 校验模型设置能否放进上下文预算，不合法时抛出错误。 */
-	readonly validateModelOptions: (options: ModelOptions) => Promise<unknown>;
+	readonly validateModelOptions: (options: ModelOptions) => Promise<Budget>;
+	readonly savePreferences: (changes: Partial<ModelPreferences>) => Promise<void>;
+	readonly preferenceOverrides: ResolvedConfig["preferenceOverrides"];
 	readonly sessionId: string;
 }
 
@@ -146,6 +152,7 @@ export class InteractionController {
 		}
 		const recovery = await history.recover(id);
 		const snapshot = showHistory ? await history.readSnapshot(id) : undefined;
+		if (snapshot && this.deps.ui.showBudget) this.deps.ui.showBudget(this.modelOptions, this.inspect(snapshot));
 		this.show({ kind: "session_opened", sessionId: id, recovery, messages: snapshot?.messages ?? null });
 	}
 
@@ -158,6 +165,10 @@ export class InteractionController {
 			createdAt: now,
 			updatedAt: now,
 		});
+		this.deps.ui.showBudget?.(
+			this.modelOptions,
+			this.inspect({ sessionId: id, historyVersion: 0, messages: [], checkpoint: null }),
+		);
 		this.show({ kind: "session_created", sessionId: id });
 	}
 
@@ -217,35 +228,50 @@ export class InteractionController {
 	private showModelSelection(menu: ModelSelectionKind) {
 		this.selection = { kind: menu };
 		const { thinking, reasoningEffort, model } = this.modelOptions;
-		const effort = thinking === "disabled" ? "off" : (reasoningEffort ?? "");
+		const effort = thinking === "disabled" ? "off" : reasoningEffort;
 		this.show({
 			kind: "option_menu",
 			menu,
 			choices: menu === "model" ? DEEPSEEK_MODELS : EFFORT_CHOICES,
-			current: menu === "model" ? (model ?? "") : effort,
+			current: menu === "model" ? model : effort,
 		});
 	}
 
 	private async applyModelSelection(kind: ModelSelectionKind, value: string): Promise<boolean> {
-		let next: ModelOptions;
+		let changes: Partial<ModelPreferences>;
 		let notice: string;
 		if (kind === "model") {
 			const model = pickOption(DEEPSEEK_MODELS, value);
 			if (!model) return false;
-			next = { ...this.modelOptions, model };
+			changes = { model };
 			notice = `模型已设为 ${model}`;
 		} else {
 			const effort = pickOption(EFFORT_CHOICES, value);
 			if (!effort) return false;
-			next =
+			changes =
 				effort === "off"
-					? { ...this.modelOptions, thinking: "disabled" }
-					: { ...this.modelOptions, thinking: "enabled", reasoningEffort: effort };
+					? { thinking: "disabled", reasoningEffort: this.modelOptions.reasoningEffort }
+					: { thinking: "enabled", reasoningEffort: effort };
 			notice = effort === "off" ? "已关闭思考" : `推理强度已设为 ${effort}`;
 		}
+		const next = { ...this.modelOptions, ...changes };
 		await this.deps.validateModelOptions(next);
+		if (this.deps.ui.showBudget) {
+			const snapshot = await this.deps.history.readSnapshot(this.currentSessionId);
+			this.deps.ui.showBudget(next, this.inspect(snapshot, next));
+		}
 		this.modelOptions = next;
 		this.notice(notice);
+		try {
+			await this.deps.savePreferences(changes);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			this.notice(`偏好保存失败，仅本进程生效。${reason}`);
+			return true;
+		}
+		for (const { field, source, value } of this.deps.preferenceOverrides) {
+			if (field in changes && changes[field] !== value) this.notice(`重启后将由${source} 覆盖此偏好，使用 ${value}`);
+		}
 		return true;
 	}
 
@@ -314,12 +340,13 @@ export class InteractionController {
 
 	private async handleSelection(selection: Selection, text: string) {
 		if (selection.kind !== "session") {
+			this.selection = null;
 			if (!text || text === "/cancel") this.notice("已取消选择");
 			else if (!(await this.applyModelSelection(selection.kind, text))) {
+				this.selection = selection;
 				this.notice("无效的选项，请输入编号或名称，回车可取消");
 				return;
 			}
-			this.selection = null;
 			this.ready();
 			return;
 		}
@@ -359,16 +386,21 @@ export class InteractionController {
 		this.ready();
 	}
 
-	private async handleContext() {
-		const { history, context, systemMessage, modelTools } = this.deps;
-		const { usage, snapshot } = await history.readContextStatus(this.currentSessionId);
-		if (this.quitting) return;
-		const { estimatedInputTokens, inputBudgetTokens } = context.inspect(
+	private inspect(snapshot: HistorySnapshot, options = this.modelOptions): Budget {
+		const { context, systemMessage, modelTools } = this.deps;
+		return context.inspect(
 			{ ...snapshot, messages: [systemMessage, ...snapshot.messages] },
-			{ ...this.modelOptions, tools: modelTools },
+			{ ...options, tools: modelTools },
 			new AbortController().signal,
 		);
-		this.show({ kind: "context", usage: usage ?? null, estimatedInputTokens, inputBudgetTokens });
+	}
+
+	private async handleContext() {
+		const { usage, snapshot } = await this.deps.history.readContextStatus(this.currentSessionId);
+		if (this.quitting) return;
+		const budget = this.inspect(snapshot);
+		this.deps.ui.showBudget?.(this.modelOptions, budget);
+		this.show({ kind: "context", usage, ...budget });
 		this.ready();
 	}
 

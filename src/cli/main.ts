@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { ProcessTerminal, type Terminal } from "@earendil-works/pi-tui";
 import { AgentLoop } from "../agent/agent-loop.ts";
 import { buildSystemPrompt } from "../agent/system-prompt.ts";
-import { resolveStateRoot } from "../config/load-config.ts";
+import { resolveStateRoot, saveModelPreferences } from "../config/load-config.ts";
 import { Compactor } from "../context/compactor.ts";
 import { DefaultContextManager } from "../context/manager.ts";
 import { exitCode } from "../interaction/commands.ts";
@@ -141,6 +141,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			executeBatch,
 			events: tui?.events ?? renderer,
 			waitForEvents: true,
+			publishContextUpdates: !!tui,
 			clock: {
 				nowMs: () => performance.now(),
 				nowIso: () => new Date().toISOString(),
@@ -173,6 +174,8 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			modelTools,
 			modelOptions,
 			validateModelOptions,
+			preferenceOverrides: config.preferenceOverrides,
+			savePreferences: (changes) => saveModelPreferences(stateRoot, changes),
 			sessionId: args.session ?? randomUUID(),
 		});
 		starting = false;

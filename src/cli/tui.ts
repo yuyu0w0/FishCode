@@ -11,13 +11,13 @@ import {
 	TuiMainScreen,
 } from "@earendil-works/pi-tui";
 import manifest from "../../package.json" with { type: "json" };
-import type { InteractionController, InteractionUi } from "../interaction/controller.ts";
+import type { InteractionController, InteractionOutput, InteractionUi } from "../interaction/controller.ts";
 import type { EventSink } from "../shared/events.ts";
 import { Conversation } from "./assistant-reply.ts";
 import { createLineUi } from "./line-ui.ts";
 import { pathCompletion } from "./path-completion.ts";
 import { PromptEditor } from "./prompt-editor.ts";
-import { CliRenderer, errorMessage } from "./render.ts";
+import { CliRenderer, errorMessage, formatBudget, formatRunUsage } from "./render.ts";
 
 const DEFAULT_APP_KEYBINDINGS = { toggleThinking: "ctrl+t", toggleTools: "ctrl+o", exitEmpty: "ctrl+d" } as const;
 
@@ -44,6 +44,16 @@ export async function startTui(
 	const screen = new TuiMainScreen(terminal, true);
 	const conversation = new Conversation(secret, redact);
 	const status = new Text("正在启动", 0, 0);
+	const footer = new Text("", 0, 0);
+	let modelLabel = "";
+	let inputBudget = 0;
+	let estimated = 0;
+	let usage = "";
+	function renderFooter() {
+		if (!inputBudget) return;
+		footer.setText(redact([modelLabel, formatBudget(estimated, inputBudget), usage].filter(Boolean).join(" · ")));
+		screen.requestRender();
+	}
 	const pending = new Map<string, string>();
 	const waiting = new Text("", 0, 0);
 	const drafts = new Text("", 0, 0);
@@ -61,6 +71,7 @@ export async function startTui(
 	screen.addChild(waiting);
 	screen.addChild(drafts);
 	screen.addChild(editor);
+	screen.addChild(footer);
 	// 首帧同步绘制，确保写入失败发生在创建会话和接收输入之前。
 	try {
 		screen.start();
@@ -78,18 +89,38 @@ export async function startTui(
 		line(errorMessage(error));
 	}
 	let selecting = false;
+	let options: Extract<InteractionOutput, { kind: "option_menu" }> | undefined;
+	let selected = 0;
+	function renderOptions() {
+		if (!options) return;
+		const { menu, choices, current } = options;
+		const title = menu === "model" ? "选择模型" : "选择推理强度，off 关闭思考";
+		const rows = choices.map(
+			(value, index) =>
+				`${selected === index ? "›" : " "} ${index + 1}. ${value}${value === current ? "（当前）" : ""}`,
+		);
+		status.setText(redact([`等待选择 · ${title}`, ...rows, "↑↓ 选择 · Enter 确认 · Esc 取消"].join("\n")));
+		screen.requestRender();
+	}
 	function refreshPending() {
 		waiting.setText(Array.from(pending.values(), (text) => `待应用：${redact(text)}`).join("\n"));
 		screen.requestRender();
 	}
 	function ready() {
 		selecting = false;
+		options = undefined;
 		status.setText("空闲 · /help 帮助 · /exit 退出");
 		screen.requestRender();
 	}
 	const renderer = new CliRenderer(line, secret);
 	const notices = createLineUi({ renderer, prompt: ready, report, close });
 	const ui: InteractionUi = {
+		showBudget(options, budget) {
+			modelLabel = `${options.model} · 思考 ${options.thinking === "disabled" ? "off" : options.reasoningEffort}`;
+			inputBudget = budget.inputBudgetTokens;
+			estimated = budget.estimatedInputTokens;
+			renderFooter();
+		},
 		show(output) {
 			if (output.kind === "user_input") {
 				editor.remember(output.text);
@@ -110,6 +141,8 @@ export async function startTui(
 			}
 			if (output.kind === "drafts_pending") return;
 			if (output.kind === "run_started") {
+				usage = "本次用量待返回";
+				renderFooter();
 				pending.clear();
 				for (const steer of output.steers) pending.set(steer.steerId, steer.content);
 				refreshPending();
@@ -123,10 +156,14 @@ export async function startTui(
 				return;
 			}
 			if (output.kind === "run_finished") {
+				usage = formatRunUsage(output.result);
+				renderFooter();
 				pending.clear();
 				refreshPending();
 			}
 			if (output.kind === "session_opened" || output.kind === "session_created") {
+				usage = "";
+				renderFooter();
 				conversation.open(output.sessionId);
 				editor.open(output.sessionId);
 			}
@@ -135,7 +172,14 @@ export async function startTui(
 				if (output.messages) conversation.transcript(output.messages);
 				return;
 			}
-			if (output.kind === "session_menu" || output.kind === "option_menu") {
+			if (output.kind === "option_menu") {
+				selecting = true;
+				options = output;
+				selected = output.choices.indexOf(output.current);
+				renderOptions();
+				return;
+			}
+			if (output.kind === "session_menu") {
 				selecting = true;
 				status.setText("等待选择");
 			}
@@ -144,6 +188,20 @@ export async function startTui(
 	};
 	const events: EventSink = {
 		async publish(event) {
+			if (event.type === "context_update") {
+				estimated += event.payload.addedTokens;
+				if (event.payload.totals) usage = formatRunUsage(event.payload.totals);
+				renderFooter();
+				return;
+			}
+			if (event.type === "compaction_end") {
+				const { checkpointId, estimatedInputTokensAfter } = event.payload;
+				// 预览成功但检查点写入失败时，原上下文仍然有效。
+				if (checkpointId && estimatedInputTokensAfter !== null) {
+					estimated = estimatedInputTokensAfter;
+					renderFooter();
+				}
+			}
 			if (conversation.accept(event)) screen.requestRender();
 			else if (event.type === "steer_applied") {
 				const { steerId } = event.payload;
@@ -170,8 +228,22 @@ export async function startTui(
 			let cleared = false;
 			screen.addInputListener((data) => {
 				if (isKeyRelease(data) || editor.pasting) return;
-				const interrupt = getKeybindings().matches(data, "tui.input.copy");
+				const keys = getKeybindings();
+				const interrupt = keys.matches(data, "tui.input.copy");
 				if (!interrupt) cleared = false;
+				if (options && editor.empty) {
+					const count = options.choices.length;
+					const up = keys.matches(data, "tui.select.up");
+					if (up || keys.matches(data, "tui.select.down")) {
+						selected = (selected + (up ? -1 : 1) + count) % count;
+						renderOptions();
+						return { consume: true };
+					}
+					if (keys.matches(data, "tui.select.confirm")) {
+						void controller.submit(String(selected + 1));
+						return { consume: true };
+					}
+				}
 				if (matchesKey(data, DEFAULT_APP_KEYBINDINGS.toggleTools)) {
 					conversation.toggleTools();
 					screen.requestRender();

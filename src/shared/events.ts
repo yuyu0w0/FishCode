@@ -20,6 +20,11 @@ interface EventPayloads {
 	session_recovery: SessionRecovery;
 	run_start: { readonly limits: RunLimits };
 	run_end: { readonly result: RunResult };
+	/** 只计入已提交消息的本地估算增量。用量为当前运行累计值。 */
+	context_update: {
+		readonly addedTokens: number;
+		readonly totals: Pick<RunResult, "usage" | "usageIncomplete"> | null;
+	};
 	turn_start: { readonly turnIndex: number };
 	turn_end: {
 		readonly turnIndex: number;

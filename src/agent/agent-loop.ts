@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { MODEL_DEFAULTS, RUN_DEFAULTS } from "../config/defaults.ts";
 import type { Compactor } from "../context/compactor.ts";
 import { groupMessageBlocks } from "../context/message-blocks.ts";
+import { estimateMessageTokens } from "../context/token-estimator.ts";
 import { type ModelClient, type ModelRequest, ModelRequestError, type ModelResponse } from "../model/types.ts";
 import {
 	type ContextCheckpoint,
@@ -34,6 +35,7 @@ export interface AgentLoopDependencies {
 	readonly events: EventSink;
 	readonly onEventObserverError?: (failure: EventObserverFailure) => void | Promise<void>;
 	readonly waitForEvents?: boolean;
+	readonly publishContextUpdates?: boolean;
 	readonly maxToolConcurrency?: number;
 	readonly clock: Clock;
 	readonly limits?: RunLimits;
@@ -234,6 +236,7 @@ export class AgentLoop {
 			events,
 			onEventObserverError,
 			waitForEvents,
+			publishContextUpdates,
 			maxToolConcurrency,
 			clock,
 			systemPrompt,
@@ -280,6 +283,11 @@ export class AgentLoop {
 			usageIncomplete ||= incomplete;
 		}
 
+		function publishContextUpdate(addedTokens: number) {
+			const totals = modelAttemptCount ? { usage, usageIncomplete } : null;
+			publish({ type: "context_update", payload: { addedTokens, totals } });
+		}
+
 		async function append(body: EventBody<SessionEntry> | EventBody<SessionEntry>[]): Promise<void> {
 			try {
 				const entries = (Array.isArray(body) ? body : [body]).map(
@@ -295,6 +303,13 @@ export class AgentLoop {
 				const [first] = entries;
 				if (first && entries.length === 1) await history.append(first);
 				else if (first) await history.appendBatch(entries);
+				if (publishContextUpdates && first?.type === "message_committed") {
+					let addedTokens = 0;
+					for (const entry of entries) {
+						if (entry.type === "message_committed") addedTokens += estimateMessageTokens(entry.payload.message);
+					}
+					publishContextUpdate(addedTokens);
+				}
 			} catch (cause) {
 				throw operationFailure("persistence_error", cause);
 			}
@@ -414,6 +429,7 @@ export class AgentLoop {
 					type: "compaction_end",
 					payload: { checkpointId, estimatedInputTokensBefore, estimatedInputTokensAfter, usage: summaryUsage, error },
 				});
+				if (publishContextUpdates) publishContextUpdate(0);
 			}
 		}
 
