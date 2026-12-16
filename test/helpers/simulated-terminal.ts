@@ -6,7 +6,13 @@ export class SimulatedTerminal implements Terminal {
 	readonly columns = 100;
 	readonly rows = 30;
 	readonly kittyProtocolActive = false;
-	private readonly screen = new xterm.Terminal({ cols: this.columns, rows: this.rows, allowProposedApi: true });
+	// 保留一整份展开后的 Bash 输出（最多 2000 行）和前后的对话。
+	private readonly screen = new xterm.Terminal({
+		cols: this.columns,
+		rows: this.rows,
+		scrollback: 3000,
+		allowProposedApi: true,
+	});
 	private onInput?: (data: string) => void;
 	cursorVisible = true;
 	output = "";

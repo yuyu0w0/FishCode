@@ -1,4 +1,4 @@
-import { type Component, Text } from "@earendil-works/pi-tui";
+import { type Component, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ToolStart } from "../shared/events.ts";
 import type { ToolResult } from "../shared/tools.ts";
 
@@ -17,15 +17,28 @@ export class ToolCard implements Component {
 	private readonly body = new Text("", 0, 0);
 	private target: string | undefined;
 	private label = "";
-	private tail = false;
+	private toolName = "";
+	private compact: { label: string; suffix: string } | undefined;
 
 	constructor(display: { expanded: boolean }, redact: (text: string) => string) {
 		this.display = display;
 		this.redact = redact;
 	}
 
+	private setHeader(state: string, details: string, log = "") {
+		const { toolName } = this;
+		const fold = toolName === "bash" || toolName === "read";
+		this.compact = fold
+			? {
+					label: this.redact(title(toolName, this.target)).replace(/\s+/gu, " "),
+					suffix: ` · ${state} · Ctrl+O 展开`,
+				}
+			: undefined;
+		this.header.setText(this.redact(fold ? `${details} · Ctrl+O 折叠${log}` : details));
+	}
+
 	start({ toolName, command, path, offset = 1, limit }: ToolStart) {
-		this.tail = toolName === "bash";
+		this.toolName = toolName;
 		this.target = command
 			? this.redact(command)
 					.trim()
@@ -34,7 +47,7 @@ export class ToolCard implements Component {
 			: path;
 		this.label = title(toolName, this.target);
 		if (toolName === "read") this.label += ` · 从第 ${offset} 行${limit ? `，最多 ${limit} 行` : ""}`;
-		this.header.setText(this.redact(`${this.label} · 执行中`));
+		this.setHeader("执行中", `${this.label} · 执行中`);
 	}
 
 	preview(content: string) {
@@ -42,17 +55,19 @@ export class ToolCard implements Component {
 	}
 
 	missing() {
-		this.header.setText(this.redact(`${this.label} · 结果未知 · 副作用未知`));
+		const state = "结果未知 · 副作用未知";
+		this.setHeader(state, `${this.label} · ${state}`);
 	}
 
 	finish(result: ToolResult) {
 		const { toolName, status, sideEffectStatus, details, content } = result;
+		this.toolName = toolName;
 		const path = typeof details?.path === "string" ? details.path : undefined;
-		const parts = [title(toolName, path ?? this.target), states[status]];
+		this.target = path ?? this.target;
+		const parts = [title(toolName, this.target), states[status]];
 		let body = content;
 		let log = "";
 		if (toolName === "bash" && typeof details?.output === "string") {
-			this.tail = true;
 			const { exitCode, durationMs, truncated, logPath, logComplete } = details;
 			if (typeof exitCode === "number") parts.push(`退出码 ${exitCode}`);
 			if (typeof durationMs === "number") parts.push(`耗时 ${Math.round(durationMs)} ms`);
@@ -81,7 +96,8 @@ export class ToolCard implements Component {
 			}
 		}
 		parts.push(effects[sideEffectStatus]);
-		this.header.setText(this.redact(parts.join(" · ") + log));
+		const state = states[status] + (sideEffectStatus === "unknown" ? " · 副作用未知" : "");
+		this.setHeader(state, parts.join(" · "), log);
 		this.preview(body);
 	}
 
@@ -91,11 +107,17 @@ export class ToolCard implements Component {
 	}
 
 	render(width: number) {
+		// 折叠时跳过正文排版，实时输出仅更新展开后可见的内容。
+		if (this.compact && !this.display.expanded) {
+			const { label, suffix } = this.compact;
+			const available = width - visibleWidth(suffix);
+			const target = available >= 8 ? truncateToWidth(label, available) : title(this.toolName);
+			return new Text(target + suffix, 0, 0).render(width);
+		}
 		const lines = this.header.render(width);
 		const body = this.body.render(width);
-		if (body.length <= previewLines) return [...lines, ...body];
+		if (this.compact || body.length <= previewLines) return [...lines, ...body];
 		const hint = new Text(this.display.expanded ? "Ctrl+O 折叠" : "Ctrl+O 展开", 0, 0);
-		const preview = this.tail ? body.slice(-previewLines) : body.slice(0, previewLines);
-		return [...lines, ...(this.display.expanded ? body : preview), ...hint.render(width)];
+		return [...lines, ...(this.display.expanded ? body : body.slice(0, previewLines)), ...hint.render(width)];
 	}
 }

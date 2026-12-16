@@ -84,7 +84,36 @@ it("写入取消后只展示实际创建的目录和文件，不将请求行数�
 	expect(text).not.toMatch(/\d+ 行|\d+ 字节/);
 });
 
-it("无输出命令和超限日志各自展示，默认只保留末尾，展开后能回看", async () => {
+it("短 Read 和 Bash 结果默认只显示工具摘要，Ctrl+O 展开后可再次收起", async () => {
+	await writeFile(join(root, "sample.txt"), "read-private");
+	const { screen, visible, model, exit } = await launchTui(root, [
+		batch(["read", { path: "sample.txt" }], ["bash", { command: "printf 'bash-%s' private" }]),
+		() => answer(),
+	]);
+	try {
+		screen.send("检查\r");
+		await visible("任务结束");
+		expect(screen.text).toContain("Read sample.txt · 成功 · Ctrl+O 展开");
+		expect(screen.text).toContain("Bash printf 'bash-%s' private · 成功 · Ctrl+O 展开");
+		expect(screen.output).not.toMatch(/read-private|bash-private/);
+		const results = model.requests[1]?.messages.filter((message) => message.role === "tool");
+		expect(results?.map((message) => message.content)).toEqual([
+			expect.stringContaining("read-private"),
+			expect.stringContaining("bash-private"),
+		]);
+		screen.key("\x0f");
+		await visible("Ctrl+O 折叠");
+		await visible("read-private");
+		await visible("bash-private");
+		screen.key("\x0f");
+		await visible("Ctrl+O 展开");
+		expect(screen.text).not.toMatch(/read-private|bash-private/);
+	} finally {
+		await exit();
+	}
+}, 15000);
+
+it("无输出命令和超限日志默认折叠，展开后能回看退出信息和日志位置", async () => {
 	const { screen, visible, exit } = await launchTui(root, [
 		batch(["bash", { command: "true" }], ["bash", { command: "printf 'row%04d\\n' {1..2010}" }]),
 		() => answer(),
@@ -92,10 +121,15 @@ it("无输出命令和超限日志各自展示，默认只保留末尾，展开�
 	try {
 		screen.send("日志\r");
 		await visible("任务结束");
+		expect(screen.text).toContain("Bash true · 成功 · Ctrl+O 展开");
+		expect(screen.output).not.toMatch(/row2010|row1011|完整日志/);
+		screen.key("\x0f");
+		await visible("row1999");
 		expect(screen.text).toContain("Bash true · 成功 · 退出码 0");
 		expect(screen.text).toContain("输出已截断");
 		expect(screen.text).toContain("row2010");
-		expect(screen.text).not.toContain("row1011");
+		expect(screen.text).toContain("row1011");
+		expect(screen.text).not.toContain("row0001");
 		const log = screen.text.replace(/ *\n/g, "").match(/完整日志：(.+?\.log)/u)?.[1];
 		if (!log) throw new Error("缺少完整日志");
 		try {
@@ -105,8 +139,6 @@ it("无输出命令和超限日志各自展示，默认只保留末尾，展开�
 		} finally {
 			await rm(log);
 		}
-		screen.key("\x0f");
-		await visible("row1999");
 		screen.key("\x0f");
 		await visible("Ctrl+O 展开");
 	} finally {
@@ -123,10 +155,17 @@ it.each(["取消", "超时"])(
 		try {
 			screen.send("检查\r");
 			if (action === "取消") {
+				await visible("Ctrl+O 展开");
+				screen.key("\x0f");
 				await visible("startednow");
 				screen.key("\x03");
 			}
 			await visible("任务结束");
+			if (action === "超时") {
+				expect(screen.text).toContain("副作用未知");
+				screen.key("\x0f");
+				await visible("Ctrl+O 折叠");
+			}
 			expect(screen.text).toContain(action === "取消" ? "Bash 命令已取消" : "Bash 命令超时");
 			expect(screen.text.replace(/ *\n/g, "")).toContain("副作用未知");
 		} finally {
@@ -146,6 +185,9 @@ it("Bash 末尾预览覆盖旧预览，保留编辑并显示实际退出码", as
 	const { screen, visible, exit } = await launchTui(root, [batch(["bash", { command, timeout: 12 }]), () => answer()]);
 	try {
 		screen.send("执行\r");
+		await visible("Ctrl+O 展开");
+		expect(screen.output).not.toContain("phase1");
+		screen.key("\x0f");
 		await visible("phase1");
 		expect(screen.text).toContain("Bash printf");
 		screen.send("草稿");
@@ -195,8 +237,8 @@ it("并行读取后按实际结果展示范围、新建行数和编辑差异，�
 		await visible("任务结束");
 		screen.send("再试\r");
 		await visible("再次完成");
-		expect(screen.text).toContain("Read one · 成功 · 第 2–3 行");
-		expect(screen.text).toContain("Read two · 成功 · 第 1–1 行");
+		expect(screen.text).toContain("Read one · 成功 · Ctrl+O 展开");
+		expect(screen.text).toContain("Read two · 成功 · Ctrl+O 展开");
 		expect(screen.text).toContain("Write out · 成功 · 创建 2 行");
 		expect(screen.text).toContain("Edit out · 成功");
 		expect(screen.text).toContain("Write out · 失败 · 无副作用");
@@ -204,6 +246,8 @@ it("并行读取后按实际结果展示范围、新建行数和编辑差异，�
 		expect(await readFile(join(root, "out"), "utf8")).toBe("after\nend\n");
 		screen.key("\x0f");
 		await visible("-before");
+		expect(screen.text).toContain("Read one · 成功 · 第 2–3 行");
+		expect(screen.text).toContain("Read two · 成功 · 第 1–1 行");
 		expect(screen.text).toContain("+after");
 	} finally {
 		await exit();
