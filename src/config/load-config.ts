@@ -162,7 +162,15 @@ export async function loadConfig(env: ConfigEnvironment, configPath?: string): P
 			`缺少 DEEPSEEK_API_KEY。请设置同名环境变量，或在 ${dotenvPath} 中配置。`,
 			dotenv === undefined ? dotenvPath : undefined,
 		);
-	const modelName = get("DEEPSEEK_MODEL") ?? settings.model?.model ?? MODEL_DEFAULTS.model;
+	const preferenceOverrides: ResolvedConfig["preferenceOverrides"][number][] = [];
+	function preference(field: keyof ModelPreferences, name: string) {
+		const value = get(name);
+		if (value === undefined) return settings.model?.[field] ?? MODEL_DEFAULTS[field];
+		const source = env[name] === undefined ? "用户 .env" : "进程环境变量";
+		preferenceOverrides.push({ field, source: `${source} ${name}` });
+		return value;
+	}
+	const modelName = preference("model", "DEEPSEEK_MODEL");
 	if (!modelNameSchema.Check(modelName)) configError("配置值无效，字段 /model/model");
 	const merged = {
 		model: {
@@ -187,9 +195,8 @@ export async function loadConfig(env: ConfigEnvironment, configPath?: string): P
 				"DEEPSEEK_STREAM_IDLE_TIMEOUT_MS",
 				settings.model?.streamIdleTimeoutMs ?? MODEL_DEFAULTS.streamIdleTimeoutMs,
 			),
-			thinking: get("DEEPSEEK_THINKING") ?? settings.model?.thinking ?? MODEL_DEFAULTS.thinking,
-			reasoningEffort:
-				get("DEEPSEEK_REASONING_EFFORT") ?? settings.model?.reasoningEffort ?? MODEL_DEFAULTS.reasoningEffort,
+			thinking: preference("thinking", "DEEPSEEK_THINKING"),
+			reasoningEffort: preference("reasoningEffort", "DEEPSEEK_REASONING_EFFORT"),
 		},
 		tools: {
 			...TOOLS_DEFAULTS,
@@ -216,15 +223,5 @@ export async function loadConfig(env: ConfigEnvironment, configPath?: string): P
 		configError("主请求输入预算必须大于零，请检查窗口、输出上限和安全余量");
 	if (model.contextWindow - context.summaryMaxOutputTokens - context.contextSafetyMarginTokens <= 0)
 		configError("摘要输入预算必须大于零，请检查窗口、摘要输出上限和安全余量");
-	const preferenceOverrides: ResolvedConfig["preferenceOverrides"][number][] = [];
-	for (const [field, name] of [
-		["model", "DEEPSEEK_MODEL"],
-		["thinking", "DEEPSEEK_THINKING"],
-		["reasoningEffort", "DEEPSEEK_REASONING_EFFORT"],
-	] as const) {
-		if (get(name) === undefined) continue;
-		const source = env[name] === undefined ? "用户 .env" : "进程环境变量";
-		preferenceOverrides.push({ field, source: `${source} ${name}`, value: model[field] });
-	}
 	return { ...merged, preferenceOverrides };
 }

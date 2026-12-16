@@ -11,6 +11,7 @@ import {
 	TuiMainScreen,
 } from "@earendil-works/pi-tui";
 import manifest from "../../package.json" with { type: "json" };
+import { effectiveEffort } from "../config/defaults.ts";
 import type { InteractionController, InteractionOutput, InteractionUi } from "../interaction/controller.ts";
 import type { EventSink } from "../shared/events.ts";
 import { Conversation } from "./assistant-reply.ts";
@@ -116,7 +117,7 @@ export async function startTui(
 	const notices = createLineUi({ renderer, prompt: ready, report, close });
 	const ui: InteractionUi = {
 		showBudget(options, budget) {
-			modelLabel = `${options.model} · 思考 ${options.thinking === "disabled" ? "off" : options.reasoningEffort}`;
+			modelLabel = `${options.model} · 思考 ${effectiveEffort(options)}`;
 			inputBudget = budget.inputBudgetTokens;
 			estimated = budget.estimatedInputTokens;
 			renderFooter();
@@ -189,7 +190,7 @@ export async function startTui(
 	const events: EventSink = {
 		async publish(event) {
 			if (event.type === "context_update") {
-				estimated += event.payload.addedTokens;
+				estimated += event.payload.tokenDelta;
 				if (event.payload.totals) usage = formatRunUsage(event.payload.totals);
 				renderFooter();
 				return;
@@ -219,11 +220,16 @@ export async function startTui(
 		events,
 		report,
 		read(controller: InteractionController) {
+			let choosing = false;
 			editor.onSubmit = (value) => {
-				void controller.submit(value);
+				if (!options) return void controller.submit(value);
+				choosing = true;
+				void controller.submit(value).finally(() => {
+					choosing = false;
+				});
 			};
 			editor.onEscape = () => {
-				if (selecting) void controller.submit("/cancel");
+				if (selecting) editor.onSubmit?.("/cancel");
 			};
 			let cleared = false;
 			screen.addInputListener((data) => {
@@ -232,6 +238,8 @@ export async function startTui(
 				const interrupt = keys.matches(data, "tui.input.copy");
 				if (!interrupt) cleared = false;
 				if (options && editor.empty) {
+					// 菜单异步校验、保存期间的重复确认不能成为下一条任务。
+					if (choosing && keys.matches(data, "tui.select.confirm")) return { consume: true };
 					const count = options.choices.length;
 					const up = keys.matches(data, "tui.select.up");
 					if (up || keys.matches(data, "tui.select.down")) {
@@ -240,7 +248,7 @@ export async function startTui(
 						return { consume: true };
 					}
 					if (keys.matches(data, "tui.select.confirm")) {
-						void controller.submit(String(selected + 1));
+						editor.onSubmit?.(String(selected + 1));
 						return { consume: true };
 					}
 				}

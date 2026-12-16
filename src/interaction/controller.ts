@@ -1,7 +1,7 @@
 ﻿import { randomUUID } from "node:crypto";
 import { relative } from "node:path";
 import type { AgentLoop, AgentRunInput } from "../agent/agent-loop.ts";
-import { DEEPSEEK_MODELS, type ModelPreferences, type ResolvedConfig } from "../config/defaults.ts";
+import { DEEPSEEK_MODELS, effectiveEffort, type ModelPreferences, type ResolvedConfig } from "../config/defaults.ts";
 import type { DefaultContextManager } from "../context/manager.ts";
 import type { Workspace } from "../platform/workspace.ts";
 import type { JsonlStore } from "../session/jsonl-store.ts";
@@ -227,13 +227,11 @@ export class InteractionController {
 
 	private showModelSelection(menu: ModelSelectionKind) {
 		this.selection = { kind: menu };
-		const { thinking, reasoningEffort, model } = this.modelOptions;
-		const effort = thinking === "disabled" ? "off" : reasoningEffort;
 		this.show({
 			kind: "option_menu",
 			menu,
 			choices: menu === "model" ? DEEPSEEK_MODELS : EFFORT_CHOICES,
-			current: menu === "model" ? model : effort,
+			current: menu === "model" ? this.modelOptions.model : effectiveEffort(this.modelOptions),
 		});
 	}
 
@@ -256,6 +254,23 @@ export class InteractionController {
 		}
 		const next = { ...this.modelOptions, ...changes };
 		await this.deps.validateModelOptions(next);
+		// 启动时生效的环境值可能与新保存的思考开关组合成超预算请求。
+		let restart = next;
+		const overrides: string[] = [];
+		for (const { field, source } of this.deps.preferenceOverrides) {
+			const value = this.deps.modelOptions[field];
+			if (next[field] === value) continue;
+			restart = { ...restart, [field]: value };
+			if (field in changes) overrides.push(`${source}=${value}`);
+		}
+		if (overrides.length) {
+			try {
+				await this.deps.validateModelOptions(restart);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				throw new Error(`切换未生效，重启后受 ${overrides.join("、")} 覆盖。${reason}`);
+			}
+		}
 		if (this.deps.ui.showBudget) {
 			const snapshot = await this.deps.history.readSnapshot(this.currentSessionId);
 			this.deps.ui.showBudget(next, this.inspect(snapshot, next));
@@ -269,9 +284,7 @@ export class InteractionController {
 			this.notice(`偏好保存失败，仅本进程生效。${reason}`);
 			return true;
 		}
-		for (const { field, source, value } of this.deps.preferenceOverrides) {
-			if (field in changes && changes[field] !== value) this.notice(`重启后将由${source} 覆盖此偏好，使用 ${value}`);
-		}
+		if (overrides.length) this.notice(`重启后将由${overrides.join("、")} 覆盖此偏好`);
 		return true;
 	}
 
@@ -344,7 +357,7 @@ export class InteractionController {
 			if (!text || text === "/cancel") this.notice("已取消选择");
 			else if (!(await this.applyModelSelection(selection.kind, text))) {
 				this.selection = selection;
-				this.notice("无效的选项，请输入编号或名称，回车可取消");
+				this.notice("无效的选项，请输入编号或名称，输入 /cancel 取消");
 				return;
 			}
 			this.ready();

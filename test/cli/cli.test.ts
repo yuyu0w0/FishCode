@@ -8,12 +8,13 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { type CliOptions, runCli } from "../../src/cli/main.ts";
+import { SUMMARY_SECTIONS } from "../../src/context/summary-prompt.ts";
 import { resolveBash } from "../../src/platform/process-runner.ts";
 import { JsonlStore } from "../../src/session/jsonl-store.ts";
 import type { SessionEntry } from "../../src/shared/sessions.ts";
 import { ScriptedModel } from "../helpers/scripted-model.ts";
 import { SimulatedTerminal } from "../helpers/simulated-terminal.ts";
-import { pause } from "../helpers/tui-cli.ts";
+import { batch, pause, answer as reply } from "../helpers/tui-cli.ts";
 
 let root: string;
 let state: string;
@@ -83,6 +84,12 @@ function launch(
 		...(tuiTerminal ? { tuiTerminal } : {}),
 	});
 	return { input, result, output: () => output, interrupt: () => signals.handler() };
+}
+
+function usedPercent(screen: SimulatedTerminal) {
+	const match = /预计已用 ([\d.]+)%/.exec(screen.text);
+	if (!match) throw new Error(`未显示输入预算占用比例\n${screen.text}`);
+	return Number(match[1]);
 }
 
 function exitTui(screen: SimulatedTerminal, cli: ReturnType<typeof launch>) {
@@ -290,6 +297,35 @@ it("TUI 在模型只返回完整回复时也能看到答案，重新打开后内
 	}
 });
 
+it("单次运行压缩工具结果后，最终答复释放被摘要覆盖的用户原文，底栏与只读查询一致", async () => {
+	await writeFile(join(root, "large.txt"), "a".repeat(22000));
+	const model = new ScriptedModel([
+		batch(["read", { path: "large.txt" }]),
+		() => reply(SUMMARY_SECTIONS.map(([title]) => `## ${title}\n无`).join("\n")),
+		() => reply("读取完成"),
+	]);
+	const screen = new SimulatedTerminal();
+	const cli = launch(
+		[],
+		model,
+		{ DEEPSEEK_CONTEXT_WINDOW: "16000", DEEPSEEK_MAX_OUTPUT_TOKENS: "8000" },
+		{ tuiTerminal: screen },
+	);
+	try {
+		await vi.waitFor(() => expect(screen.text).toContain("空闲"));
+		screen.key(`\x1b[200~${"检查".repeat(400)}\x1b[201~`);
+		screen.key("\r");
+		await vi.waitFor(() => expect(screen.text).toContain("任务结束 model_stop"), { timeout: 5000 });
+		expect(model.requests.map((request) => request.purpose)).toEqual(["agent", "summary", "agent"]);
+		const after = usedPercent(screen);
+		screen.send("/context\r");
+		await vi.waitFor(() => expect(screen.text).toContain("预计剩余上下文"));
+		expect(usedPercent(screen)).toBe(after);
+	} finally {
+		await exitTui(screen, cli);
+	}
+});
+
 it("工具结果提交后，下一轮主请求等待期间能看到本地占用和本次累计用量", async () => {
 	await writeFile(join(root, "payload.txt"), "a".repeat(10000));
 	const gate = pause();
@@ -312,13 +348,12 @@ it("工具结果提交后，下一轮主请求等待期间能看到本地占用�
 	]);
 	const screen = new SimulatedTerminal();
 	const cli = launch([], model, {}, { tuiTerminal: screen });
-	const used = () => Number(/预计已用 ([\d.]+)%/.exec(screen.text)?.[1]);
 	try {
 		await vi.waitFor(() => expect(screen.text).toContain("空闲"));
-		const initial = used();
+		const initial = usedPercent(screen);
 		screen.send("检查文件\r");
 		await vi.waitFor(() => expect(model.requests).toHaveLength(2));
-		await vi.waitFor(() => expect(used()).toBeGreaterThan(initial + 12));
+		await vi.waitFor(() => expect(usedPercent(screen)).toBeGreaterThan(initial + 12));
 		expect(screen.text).toContain("本次输入 100 · 输出 20 token");
 		gate.release();
 		await vi.waitFor(() => expect(screen.text).toContain("本次输入 300 · 输出 20 token（不完整）"));
@@ -351,12 +386,11 @@ it("TUI 底栏按有效思考模式刷新预算，累计用量每次运行重新
 	const visible = (text: string) => vi.waitFor(() => expect(screen.text).toContain(text));
 	try {
 		await visible("deepseek-flash · 思考 off");
-		const used = () => Number(/预计已用 ([\d.]+)%/.exec(screen.text)?.[1]);
-		const initial = used();
+		const initial = usedPercent(screen);
 		expect(initial).toBeGreaterThan(0);
 		screen.send("/effort max\r");
 		await visible("deepseek-flash · 思考 max");
-		expect(used()).toBeGreaterThan(initial);
+		expect(usedPercent(screen)).toBeGreaterThan(initial);
 		screen.send("第一轮\r");
 		await visible("本次输入 1,200 · 输出 40 token");
 		await visible("空闲");
@@ -387,7 +421,8 @@ it("TUI 用方向键确认模型和推理强度，下一次请求采用所选值
 		screen.send("/model\r");
 		await vi.waitFor(() => expect(screen.text).toContain("选择模型"));
 		screen.key("\x1b[B");
-		screen.key("\r");
+		// 连按确认时，第二次回车不能把选项编号发成新任务。
+		screen.send("\r\r");
 		await vi.waitFor(() => expect(screen.text).toContain("模型已设为 deepseek-v4-pro"));
 		screen.send("/effort\r");
 		await vi.waitFor(() => expect(screen.text).toContain("选择推理强度"));
@@ -397,6 +432,7 @@ it("TUI 用方向键确认模型和推理强度，下一次请求采用所选值
 		screen.send("试运行\r");
 		await vi.waitFor(() => expect(screen.text).toContain("任务结束 model_stop"));
 		expect(model.requests).toMatchObject([{ model: "deepseek-v4-pro", thinking: "enabled", reasoningEffort: "max" }]);
+		expect(model.requests[0]?.messages.at(-1)?.content).toBe("试运行");
 	} finally {
 		await exitTui(screen, cli);
 	}
@@ -887,6 +923,27 @@ it("进程环境和用户 .env 按字段覆盖全局偏好，切换时说明重�
 		{ model: "deepseek-v4-pro", thinking: "enabled", reasoningEffort: "max" },
 		{ model: "deepseek-flash", thinking: "enabled", reasoningEffort: "low" },
 	]);
+});
+
+it("环境覆盖会导致重启超预算时拒绝切换，原设置仍可启动", async () => {
+	await mkdir(state);
+	const path = join(state, "settings.json");
+	const original = JSON.stringify({ model: { thinking: "disabled" } });
+	await writeFile(path, original);
+	const env = {
+		DEEPSEEK_CONTEXT_WINDOW: "100000",
+		DEEPSEEK_THINKING: undefined,
+		DEEPSEEK_REASONING_EFFORT: "max",
+		DEEPSEEK_MAX_OUTPUT_TOKENS: undefined,
+	};
+	const model = new ScriptedModel([() => answer, () => answer]);
+	const cli = launch([], model, env);
+	cli.input.end("/effort high\n继续\n");
+	expect(await cli.result).toBe(0);
+	expect(cli.output()).toMatch(/重启.*DEEPSEEK_REASONING_EFFORT.*预算/);
+	expect(await readFile(path, "utf8")).toBe(original);
+	expect(await launch(["--prompt", "再次启动"], model, env).result).toBe(0);
+	expect(model.requests.map((request) => request.thinking)).toEqual(["disabled", "disabled"]);
 });
 
 it("菜单保存失败说明原因，保留本进程选择和外部修改的文件", async () => {

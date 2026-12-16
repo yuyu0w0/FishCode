@@ -283,14 +283,18 @@ export class AgentLoop {
 			usageIncomplete ||= incomplete;
 		}
 
-		function publishContextUpdate(addedTokens: number) {
+		function publishContextUpdate(tokenDelta: number) {
 			const totals = modelAttemptCount ? { usage, usageIncomplete } : null;
-			publish({ type: "context_update", payload: { addedTokens, totals } });
+			publish({ type: "context_update", payload: { tokenDelta, totals } });
 		}
 
-		async function append(body: EventBody<SessionEntry> | EventBody<SessionEntry>[]): Promise<void> {
+		async function append(
+			body: EventBody<SessionEntry> | EventBody<SessionEntry>[],
+			releasedTokens = 0,
+		): Promise<void> {
+			const records = Array.isArray(body) ? body : [body];
 			try {
-				const entries = (Array.isArray(body) ? body : [body]).map(
+				const entries = records.map(
 					(entry): SessionEntry => ({
 						...entry,
 						schemaVersion: 1,
@@ -303,15 +307,15 @@ export class AgentLoop {
 				const [first] = entries;
 				if (first && entries.length === 1) await history.append(first);
 				else if (first) await history.appendBatch(entries);
-				if (publishContextUpdates && first?.type === "message_committed") {
-					let addedTokens = 0;
-					for (const entry of entries) {
-						if (entry.type === "message_committed") addedTokens += estimateMessageTokens(entry.payload.message);
-					}
-					publishContextUpdate(addedTokens);
-				}
 			} catch (cause) {
 				throw operationFailure("persistence_error", cause);
+			}
+			if (publishContextUpdates && records[0]?.type === "message_committed") {
+				let tokenDelta = -releasedTokens;
+				for (const entry of records) {
+					if (entry.type === "message_committed") tokenDelta += estimateMessageTokens(entry.payload.message);
+				}
+				publishContextUpdate(tokenDelta);
 			}
 		}
 
@@ -570,7 +574,10 @@ export class AgentLoop {
 
 					const { message, usage: requestUsage } = response;
 					const hasUsage = Object.values(requestUsage).some((tokens) => tokens !== null);
-					await append({ type: "message_committed", payload: { message, ...(hasUsage ? { requestUsage } : {}) } });
+					await append(
+						{ type: "message_committed", payload: { message, ...(hasUsage ? { requestUsage } : {}) } },
+						modelFinishReason === "stop" ? prepared.coveredPendingTokens : 0,
+					);
 					committed = message;
 					context.observe(sessionId, prepared.checkpoint?.checkpointId ?? null, mainRequest, response);
 					if (modelFinishReason === "stop") {
