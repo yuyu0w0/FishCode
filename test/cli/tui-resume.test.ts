@@ -95,15 +95,15 @@ it("长会话菜单的选中项始终在可见窗口内", async () => {
 	try {
 		screen.send("/resume\r");
 		await visible("等待选择");
-		const viewport = () => screen.text.split("\n").slice(-screen.rows).join("\n");
-		expect(viewport()).toContain("› 1. old");
+
+		expect(screen.viewport).toContain("› 1. old");
 		screen.resize(52, 12);
-		await vi.waitFor(() => expect(viewport()).toContain("› 1. old"));
-		expect(viewport()).toContain("1 / 37");
+		await vi.waitFor(() => expect(screen.viewport).toContain("› 1. old"));
+		expect(screen.viewport).toContain("1 / 37");
 		screen.key("\x1b[A");
-		await vi.waitFor(() => expect(viewport()).toContain("› 37. s9"));
+		await vi.waitFor(() => expect(screen.viewport).toContain("› 37. s9"));
 		screen.resize(100, 30);
-		await vi.waitFor(() => expect(viewport()).toContain("26. "));
+		await vi.waitFor(() => expect(screen.viewport).toContain("26. "));
 		screen.key("\x1b");
 		await visible("已取消选择会话");
 	} finally {

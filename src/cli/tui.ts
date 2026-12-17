@@ -19,7 +19,7 @@ import { Conversation } from "./assistant-reply.ts";
 import { createLineUi } from "./line-ui.ts";
 import { MainScreen } from "./main-screen.ts";
 import { pathCompletion } from "./path-completion.ts";
-import { PromptEditor } from "./prompt-editor.ts";
+import { menuStart, PromptEditor } from "./prompt-editor.ts";
 import { CliRenderer, errorMessage, formatBudget, formatRunUsage, formatTasks } from "./render.ts";
 
 const DEFAULT_APP_KEYBINDINGS = { toggleThinking: "ctrl+t", toggleTools: "ctrl+o", exitEmpty: "ctrl+d" } as const;
@@ -103,7 +103,7 @@ export async function startTui(
 		if (!options) return status.render(width);
 		const { title, choices, first } = options;
 		const count = Math.max(1, Math.min(12, terminal.rows - 8 - footer.render(width).length));
-		const start = Math.max(0, Math.min(selected - Math.floor(count / 2), choices.length - count));
+		const start = menuStart(selected, count, choices.length);
 		const rows = choices.slice(start, start + count).map((value, offset) => {
 			const index = start + offset;
 			return `${selected === index ? "›" : " "} ${index + first}. ${redact(value).replace(/\s+/gu, " ")}`;

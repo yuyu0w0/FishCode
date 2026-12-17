@@ -22,6 +22,10 @@ export class SimulatedTerminal implements Terminal {
 		return !!this.onInput;
 	}
 
+	get viewport() {
+		return this.text.split("\n").slice(-this.rows).join("\n");
+	}
+
 	get text() {
 		const buffer = this.screen.buffer.active;
 		return Array.from({ length: buffer.length }, (_, index) => buffer.getLine(index)?.translateToString(true)).join(

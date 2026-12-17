@@ -68,7 +68,7 @@ it("@ 按名称模糊排序、限定目录、保留引用原文，跨重启不�
 		await visible("lib/FastBuffer.ts");
 		expect(screen.text).toMatch(/→ fb.ts/);
 		screen.resize(48, 16);
-		await vi.waitFor(() => expect(screen.text.split("\n").slice(-16).join("\n")).toContain("→ fb.ts"));
+		await vi.waitFor(() => expect(screen.viewport).toContain("→ fb.ts"));
 		expect(screen.text).not.toContain("fb.tmp");
 		screen.send("\x1b\x15请看 @src/fb");
 		await visible("src/深 层/FastBuffer.ts");
@@ -127,12 +127,12 @@ it("Tab 排除忽略项、元数据、依赖与越界链接，最多 20 项，Es
 		await visible("z19");
 		expect(screen.text).not.toContain("z20");
 		screen.resize(50, 13);
-		const viewport = () => screen.text.split("\n").slice(-screen.rows).join("\n");
-		await vi.waitFor(() => expect(viewport()).toContain("→ z00"));
-		expect(viewport()).toContain("选择 z");
+
+		await vi.waitFor(() => expect(screen.viewport).toContain("→ z00"));
+		expect(screen.viewport).toContain("选择 z");
 		screen.key("\x1b[A");
-		await vi.waitFor(() => expect(viewport()).toContain("→ z19"));
-		expect(viewport()).toContain("选择 z");
+		await vi.waitFor(() => expect(screen.viewport).toContain("→ z19"));
+		expect(screen.viewport).toContain("选择 z");
 		expect(screen.cursorVisible).toBe(true);
 		screen.resize(100, 30);
 		screen.key("\x1b");

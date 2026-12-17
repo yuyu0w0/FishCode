@@ -1,7 +1,7 @@
 import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ToolStart } from "../shared/events.ts";
 import type { ToolResult } from "../shared/tools.ts";
-import { CachedMessage } from "./cached-message.ts";
+import { CachedMessage, type DisplayMode } from "./cached-message.ts";
 
 const states = { success: "成功", error: "失败", cancelled: "已取消", not_started: "未启动", unknown: "结果未知" };
 const effects = { none: "无副作用", applied: "副作用已发生", unknown: "副作用未知" };
@@ -113,8 +113,8 @@ export class ToolCard extends CachedMessage {
 		this.body.invalidate();
 	}
 
-	protected get displayMode() {
-		return this.display.expanded;
+	protected get displayMode(): DisplayMode {
+		return this.display.expanded ? "expanded" : "collapsed";
 	}
 
 	protected layout(width: number) {

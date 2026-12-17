@@ -3,8 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { startTui } from "../../src/cli/tui.ts";
+import { RUN_DEFAULTS } from "../../src/config/defaults.ts";
 import { JsonlStore } from "../../src/session/jsonl-store.ts";
 import type { ModelStep } from "../helpers/scripted-model.ts";
+import { SimulatedTerminal } from "../helpers/simulated-terminal.ts";
 import { answer, batch, launchTui, pause } from "../helpers/tui-cli.ts";
 
 let root: string;
@@ -43,7 +46,7 @@ it("高频流在约 30 FPS 内合并刷新，缩放、切换思考后保留完�
 	const { screen, visible } = cli;
 	const write = screen.write.bind(screen);
 	screen.write = (data) => {
-		if (data.includes("计数")) frames.push(performance.now());
+		if (/计数|\d{10}/.test(data)) frames.push(performance.now());
 		write(data);
 	};
 	try {
@@ -73,6 +76,73 @@ it("高频流在约 30 FPS 内合并刷新，缩放、切换思考后保留完�
 }, 15000);
 
 // #16
+it("切换会话后迟到的正文、用量和压缩事件不进入当前画面", async () => {
+	const terminal = new SimulatedTerminal();
+	const tui = await startTui(terminal, root, (text) => text, "offline-key");
+	const old = { sessionId: "old", runId: "previous", timestamp: new Date().toISOString() };
+	try {
+		tui.ui.show({ kind: "session_created", sessionId: "old" });
+		await tui.events.publish({ ...old, seq: 1, type: "run_start", payload: { limits: RUN_DEFAULTS } });
+		tui.ui.show({ kind: "session_created", sessionId: "new" });
+		tui.ui.showBudget?.(
+			{ model: "deepseek-flash", thinking: "enabled", reasoningEffort: "high" },
+			{ estimatedInputTokens: 100, inputBudgetTokens: 1000 },
+		);
+		await tui.events.publish({
+			...old,
+			seq: 2,
+			type: "model_delta",
+			payload: { requestId: "old", attemptId: "a", channel: "content", text: "旧正文" },
+		});
+		await tui.events.publish({ ...old, seq: 3, type: "context_update", payload: { tokenDelta: 200, totals: null } });
+		await tui.events.publish({
+			...old,
+			seq: 4,
+			type: "compaction_end",
+			payload: {
+				checkpointId: "old",
+				estimatedInputTokensBefore: 400,
+				estimatedInputTokensAfter: 50,
+				usage: answer().usage,
+				error: null,
+			},
+		});
+		tui.ui.show({ kind: "notice", text: "当前会话" });
+		await vi.waitFor(() => expect(terminal.text).toContain("当前会话"));
+		expect(terminal.text).toContain("预计已用 10%");
+		expect(terminal.text).not.toMatch(/旧正文|上下文压缩完成/);
+	} finally {
+		tui.stop();
+	}
+});
+
+// #16
+it("连续按键也合并刷新，按键触发写失败时退出并恢复光标", async () => {
+	const errors: string[] = [];
+	const { screen, visible, result } = await launchTui(root, [], [], (message) => errors.push(message));
+	const frames: number[] = [];
+	const write = screen.write.bind(screen);
+	screen.write = (data) => {
+		if (data.includes("字")) frames.push(performance.now());
+		write(data);
+	};
+	for (let i = 0; i < 18; i++) {
+		screen.key("字");
+		await sleep(4);
+	}
+	await visible("字".repeat(18));
+	screen.write = () => {
+		throw new Error("输入重绘失败");
+	};
+	screen.key("a");
+	expect(await result).toBe(1);
+	expect(errors).toEqual([expect.stringContaining("输入重绘失败")]);
+	expect(screen.active).toBe(false);
+	expect(screen.cursorVisible).toBe(true);
+	expect(frames.length).toBeLessThanOrEqual(2 + ((frames.at(-1) ?? 0) - (frames[0] ?? 0)) * 0.03);
+});
+
+// #16
 it("长回答后模型菜单缩放保留选择，退出时写失败仍归还终端", async () => {
 	const errors: string[] = [];
 	const { screen, visible, model, result } = await launchTui(
@@ -87,7 +157,7 @@ it("长回答后模型菜单缩放保留选择，退出时写失败仍归还终�
 	await visible("选择模型");
 	screen.key("\x1b[B");
 	screen.resize(40, 12);
-	await vi.waitFor(() => expect(screen.text.split("\n").slice(-12).join("\n")).toContain("› 2. deepseek-v4-pro"));
+	await vi.waitFor(() => expect(screen.viewport).toContain("› 2. deepseek-v4-pro"));
 	screen.key("\r");
 	await visible("模型已设为 deepseek-v4-pro");
 	expect(model.requests).toHaveLength(1);

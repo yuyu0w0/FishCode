@@ -11,7 +11,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { Transcript } from "../interaction/transcript.ts";
 import type { AgentEvent } from "../shared/events.ts";
-import { CachedMessage } from "./cached-message.ts";
+import { CachedMessage, type DisplayMode } from "./cached-message.ts";
 import { SafeStream } from "./render.ts";
 import { ToolCard } from "./tool-card.ts";
 
@@ -95,9 +95,9 @@ class AssistantReply extends CachedMessage {
 		this.details.invalidate();
 	}
 
-	protected get displayMode() {
+	protected get displayMode(): DisplayMode {
 		if (!this.thinking.enabled || (!this.reasoning && this.startedAt === undefined)) return "hidden";
-		return this.thinking.expanded;
+		return this.thinking.expanded ? "expanded" : "collapsed";
 	}
 
 	protected layout(width: number) {

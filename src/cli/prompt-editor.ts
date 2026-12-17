@@ -11,6 +11,10 @@ const commands = COMMAND_HELP.map(([label, description]) => ({
 }));
 
 const plain = (text: string) => text;
+export function menuStart(selected: number, count: number, total: number) {
+	return Math.max(0, Math.min(selected - Math.floor(count / 2), total - count));
+}
+
 const theme = {
 	borderColor: plain,
 	selectList: { selectedPrefix: plain, selectedText: plain, description: plain, scrollInfo: plain, noMatch: plain },
@@ -136,7 +140,7 @@ export class PromptEditor {
 		const choices = this.menu?.render(width) ?? lines.slice(start);
 		const count = Math.max(1, available - start);
 		const selected = choices.findIndex((row) => row.startsWith("→ "));
-		const offset = Math.max(0, Math.min(selected - Math.floor(count / 2), choices.length - count));
+		const offset = menuStart(selected, count, choices.length);
 		return [...lines.slice(0, start), ...choices.slice(offset, offset + count)];
 	}
 
