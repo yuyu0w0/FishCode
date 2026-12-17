@@ -155,7 +155,9 @@ export class PromptEditor {
 			const end = this.paste.indexOf("\x1b[201~");
 			if (end < 0) return;
 			const rest = this.paste.slice(end + 6);
-			this.editor.insertTextAtCursor(encode(this.paste.slice(0, end)));
+			// Windows Terminal 用单独的 CR 传递粘贴换行，已有 CRLF 保留原样。
+			const pasted = this.paste.slice(0, end).replace(/\r(?!\n)/g, "\n");
+			this.editor.insertTextAtCursor(encode(pasted));
 			this.paste = undefined;
 			if (rest) this.handleInput(rest);
 			return;

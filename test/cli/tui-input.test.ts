@@ -29,6 +29,23 @@ async function launch(steps: ModelStep[] = [() => answer()]) {
 	return { screen, model, visible, result, entries: () => store.readEntries(id), id };
 }
 
+// #17 Windows Terminal 的括号粘贴会把换行发成单独的回车。
+it("Windows Terminal 粘贴的回车在编辑器和请求里均换行", async () => {
+	const { screen, model, visible, exit } = await launchTui(root, [() => answer()]);
+	try {
+		screen.send("你好\n");
+		screen.key("\x1b[200~测试甲\r  乙\x1b[201~");
+		await visible("测试甲");
+		expect(screen.viewport).toMatch(/测试甲 *\n {2}乙/);
+		screen.key("\r");
+		await visible("任务结束");
+		expect(model.requests[0]?.messages.at(-1)?.content).toBe("你好\n测试甲\n  乙");
+	} finally {
+		if (screen.active) screen.key("\x03");
+		await exit();
+	}
+});
+
 it("多行粘贴可一次撤销，换行与缩进原样提交", async () => {
 	const { screen, model, visible, result } = await launch();
 	const code = "    函数() {\r\n\treturn 1;\r\n    }\n⇥␍\t\uFE00";
