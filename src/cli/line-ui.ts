@@ -1,5 +1,5 @@
 import type { InteractionOutput, InteractionUi } from "../interaction/controller.ts";
-import type { CliRenderer } from "./render.ts";
+import { type CliRenderer, formatTasks } from "./render.ts";
 
 interface LineUiHooks {
 	readonly renderer: CliRenderer;
@@ -40,7 +40,10 @@ export function createLineUi({ renderer, prompt, report, close }: LineUiHooks): 
 				case "session_opened":
 					renderer.line(`已打开会话 ${output.sessionId}`);
 					renderer.recovery(output.recovery);
-					if (output.transcript) renderer.transcript(output.transcript.recent);
+					if (output.transcript) {
+						renderer.transcript(output.transcript.recent);
+						for (const line of formatTasks(output.transcript.tasks)) renderer.line(line);
+					}
 					break;
 				case "session_created":
 					renderer.line(`已创建会话 ${output.sessionId}`);

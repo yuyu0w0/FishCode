@@ -1,6 +1,7 @@
 import { type AutocompleteProvider, Editor, getKeybindings, SelectList, Text, type TUI } from "@earendil-works/pi-tui";
 import { wordWrapLine } from "@earendil-works/pi-tui/dist/components/editor.js";
 import { COMMAND_HELP } from "../interaction/commands.ts";
+import { rememberInput } from "../interaction/transcript.ts";
 import { MAX_PATH_CANDIDATES } from "./path-completion.ts";
 
 const commands = COMMAND_HELP.map(([label, description]) => ({
@@ -63,14 +64,12 @@ export class PromptEditor {
 	open(sessionId: string, inputs: readonly string[] = []) {
 		this.clear();
 		// 同一进程内还可调回收尾时拒收的草稿。
-		this.history = this.histories.get(sessionId) ?? inputs.toReversed();
+		this.history = this.histories.get(sessionId) ?? [...inputs];
 		this.histories.set(sessionId, this.history);
 	}
 
 	remember(text: string) {
-		if (this.history[0] === text) return;
-		this.history.unshift(text);
-		if (this.history.length > 100) this.history.pop();
+		rememberInput(this.history, text);
 	}
 
 	clear() {

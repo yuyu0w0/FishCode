@@ -5,7 +5,6 @@ import { DEEPSEEK_MODELS, effectiveEffort, type ModelPreferences, type ResolvedC
 import type { DefaultContextManager } from "../context/manager.ts";
 import type { Workspace } from "../platform/workspace.ts";
 import type { JsonlStore } from "../session/jsonl-store.ts";
-import { findContinuation } from "../session/recovery.ts";
 import type { SessionManager } from "../session/session-manager.ts";
 import type { ContextResult, HistorySnapshot } from "../shared/context.ts";
 import type { Message, TokenUsage } from "../shared/messages.ts";
@@ -44,7 +43,12 @@ export type InteractionOutput =
 			readonly inputBudgetTokens: number;
 	  }
 	| { readonly kind: "user_input"; readonly text: string }
-	| { readonly kind: "run_started"; readonly prompt: string; readonly steers: readonly SteerMessage[] }
+	| {
+			readonly kind: "run_started";
+			readonly prompt: string;
+			readonly steers: readonly SteerMessage[];
+			readonly fromRunId: string | undefined;
+	  }
 	| { readonly kind: "steer_received"; readonly steerId: string; readonly content: string }
 	| { readonly kind: "run_stopping"; readonly requested: boolean }
 	| { readonly kind: "drafts_changed"; readonly texts: readonly string[] }
@@ -154,27 +158,19 @@ export class InteractionController {
 		}
 		const recovery = await history.recover(id);
 		const view = showHistory ? await history.readSession(id) : null;
-		const transcript = view && (await buildTranscript(view.entries));
+		const transcript = view && (await buildTranscript(view.entries, recovery));
 		if (view && this.deps.ui.showBudget) this.deps.ui.showBudget(this.modelOptions, this.inspect(view.snapshot));
-		const task = view && findContinuation(view.entries, recovery);
 		const continued = new Set(
 			view?.entries.flatMap((entry) =>
 				entry.type === "run_start" && entry.payload.continuedFromRunId ? [entry.payload.continuedFromRunId] : [],
 			),
 		);
-		const hints = [...recovery.hints];
-		if (task) {
-			const { result, prompt } = task;
-			const reason = result ? result.stopReason + (result.error ? `，${result.error.message}` : "") : "缺少结束记录";
-			hints.push(`任务中断（${reason}），输入 /continue 续接：${prompt}`);
-		}
 		this.show({
 			kind: "session_opened",
 			sessionId: id,
 			transcript,
 			recovery: {
 				...recovery,
-				hints,
 				interruptedRunIds: recovery.interruptedRunIds.filter((id) => !continued.has(id)),
 			},
 		});
@@ -313,7 +309,7 @@ export class InteractionController {
 	}
 
 	private async run(prompt: string, continuation?: AgentRunInput["continuation"]): Promise<RunResult> {
-		this.show({ kind: "run_started", prompt, steers: continuation?.steers ?? [] });
+		this.show({ kind: "run_started", prompt, steers: continuation?.steers ?? [], fromRunId: continuation?.fromRunId });
 		const result = await this.deps.loop.run({
 			sessionId: this.currentSessionId,
 			workspaceRoot: this.deps.workspaceRoot,

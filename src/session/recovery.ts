@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ToolCall } from "../shared/messages.ts";
 import type { RunResult, SteerMessage } from "../shared/runs.ts";
 import type { SessionEntry, SessionRecovery } from "../shared/sessions.ts";
+import type { ToolResult } from "../shared/tools.ts";
 
 export function recoverRuns(
 	entries: readonly SessionEntry[],
@@ -77,56 +78,71 @@ export interface ContinuationCheck extends ToolCall {
 	readonly pathReferences: boolean;
 }
 
-export function findContinuation(entries: readonly SessionEntry[], recovery: SessionRecovery) {
-	const runs = new Map<string, { rootId: string; pathReferences: boolean; prompt?: string; result?: RunResult }>();
-	const lastByRoot = new Map<string, string>();
+function needsVerification(execution: Pick<ToolResult, "status" | "sideEffectStatus"> | undefined) {
+	return !execution || execution.status === "unknown" || execution.sideEffectStatus === "unknown";
+}
+
+interface Task {
+	runId: string;
+	runIds: string[];
+	prompt?: string;
+	result: RunResult | undefined;
+	steers: SteerMessage[];
+	checks: ContinuationCheck[];
+}
+
+/** 续接沿用原任务。按每个任务最近一次运行的顺序展示，首项即 /continue 的目标。 */
+export function unfinishedTasks(entries: readonly SessionEntry[], recovery: SessionRecovery) {
+	const byRun = new Map<string, Task>();
+	const latest = new Set<Task>();
+	const references = new Set<string>();
+	let calls: readonly ToolCall[] = [];
 	for (const entry of entries) {
 		const { runId } = entry;
 		if (!runId) continue;
 		if (entry.type === "run_start") {
 			const source = entry.payload.continuedFromRunId;
-			const rootId = (source && runs.get(source)?.rootId) || runId;
-			runs.set(runId, { rootId, pathReferences: entry.payload.pathReferences === true });
-			lastByRoot.set(rootId, runId);
+			const task: Task = (source && byRun.get(source)) || {
+				runId,
+				runIds: [],
+				result: undefined,
+				steers: [],
+				checks: [],
+			};
+			task.runId = runId;
+			task.runIds.push(runId);
+			task.result = undefined;
+			byRun.set(runId, task);
+			latest.delete(task);
+			latest.add(task);
+			if (entry.payload.pathReferences === true) references.add(runId);
 			continue;
 		}
-		const run = runs.get(runId);
-		if (!run) continue;
-		if (entry.type === "run_end") run.result = entry.payload.result;
-		if (
-			entry.type === "message_committed" &&
-			entry.payload.message.role === "user" &&
-			!entry.payload.message.messageId.startsWith("steer:")
-		) {
-			run.prompt ??= entry.payload.message.content;
+		const task = byRun.get(runId);
+		if (!task) continue;
+		if (entry.type === "run_end") task.result = entry.payload.result;
+		if (entry.type !== "message_committed") continue;
+		const { message, execution } = entry.payload;
+		if (message.role === "user" && task.runIds[0] === runId && !message.messageId.startsWith("steer:")) {
+			task.prompt ??= message.content;
+		}
+		if (message.role === "assistant") calls = message.toolCalls;
+		if (message.role === "tool" && needsVerification(execution)) {
+			const call = calls.find((call) => call.toolCallId === message.toolCallId);
+			if (call) task.checks.push({ ...call, pathReferences: references.has(runId) });
 		}
 	}
-	for (const [runId, run] of [...runs].reverse()) {
-		if (lastByRoot.get(run.rootId) !== runId) continue;
-		const prompt = runs.get(run.rootId)?.prompt;
-		if (prompt === undefined) continue;
-		const steers = recovery.unappliedSteers.filter((steer) => runs.get(steer.runId)?.rootId === run.rootId);
-		if (run.result?.stopReason === "model_stop" && !steers.length) continue;
-		const checks: ContinuationCheck[] = [];
-		let calls: readonly ToolCall[] = [];
-		for (const entry of entries) {
-			if (!entry.runId || entry.type !== "message_committed") continue;
-			const owner = runs.get(entry.runId);
-			if (owner?.rootId !== run.rootId) continue;
-			const { message, execution } = entry.payload;
-			if (message.role === "assistant") calls = message.toolCalls;
-			if (
-				message.role === "tool" &&
-				(!execution || execution.status === "unknown" || execution.sideEffectStatus === "unknown")
-			) {
-				const call = calls.find((call) => call.toolCallId === message.toolCallId);
-				if (call) checks.push({ ...call, pathReferences: owner.pathReferences });
-			}
-		}
-		const runIds = [...runs].filter(([, member]) => member.rootId === run.rootId).map(([id]) => id);
-		return { runId, runIds, prompt, steers, checks, result: run.result };
-	}
-	return null;
+	for (const steer of recovery.unappliedSteers) byRun.get(steer.runId)?.steers.push(steer);
+	return [...latest]
+		.reverse()
+		.filter(
+			(task): task is Task & { prompt: string } =>
+				task.prompt !== undefined && (task.result?.stopReason !== "model_stop" || task.steers.length > 0),
+		);
+}
+
+export function findContinuation(entries: readonly SessionEntry[], recovery: SessionRecovery) {
+	return unfinishedTasks(entries, recovery)[0] ?? null;
 }
 
 /** M6-J 始终按调用顺序追加结果；崩溃只可能截掉末批的一段后缀。 */
@@ -150,7 +166,7 @@ export function recoverToolCalls(entries: readonly SessionEntry[]) {
 				throw new Error(`工具结果关联异常：${message.toolCallId}`);
 			}
 			received++;
-			if (execution?.status === "unknown" || execution?.sideEffectStatus === "unknown") {
+			if (needsVerification(execution)) {
 				hasUnknown = true;
 				hasFileChange ||= call.toolName === "edit" || call.toolName === "write";
 			}

@@ -2,16 +2,18 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { runCli } from "../../src/cli/main.ts";
 import { RUN_DEFAULTS } from "../../src/config/defaults.ts";
 import { SUMMARY_SECTIONS } from "../../src/context/summary-prompt.ts";
 import { JsonlStore } from "../../src/session/jsonl-store.ts";
 import type { Message } from "../../src/shared/messages.ts";
 import type { SessionEntry } from "../../src/shared/sessions.ts";
+import { ScriptedModel } from "../helpers/scripted-model.ts";
 import { answer, batch, launchTui, pause } from "../helpers/tui-cli.ts";
 
 let root: string;
 let store: JsonlStore;
-const timestamp = "2026-01-01T00:00:00Z";
+const timestamp = "2000-01-01T00:00:00Z";
 const common = { schemaVersion: 1, sessionId: "old", runId: null, timestamp } as const;
 
 beforeEach(async () => {
@@ -26,6 +28,83 @@ afterEach(async () => {
 function commit(message: Message): SessionEntry {
 	return { ...common, entryId: message.messageId, type: "message_committed", payload: { message } };
 }
+
+// #13
+it("恢复时逐项展示中断任务和补充，单次请求不回显补充正文", async () => {
+	const args = ["--session", "old"];
+	for (const task of ["甲", "乙"]) {
+		const gate = pause();
+		const cli = await launchTui(
+			root,
+			[
+				async () => {
+					await gate.wait;
+					return answer();
+				},
+			],
+			args,
+		);
+		try {
+			cli.screen.send(`${task}\r`);
+			await vi.waitFor(() => expect(cli.model.requests).toHaveLength(1));
+			cli.screen.send(`${task}的要求\r\x03`);
+			await cli.visible("正在收尾");
+			gate.release();
+			await cli.visible("任务结束 cancelled");
+		} finally {
+			gate.release();
+			await cli.exit();
+		}
+	}
+	let output = "";
+	const code = await runCli([...args, "--prompt", "独立任务"], {
+		cwd: root,
+		env: { FISHCODE_HOME: join(root, "state"), DEEPSEEK_API_KEY: "offline-key" },
+		model: new ScriptedModel([() => answer()]),
+		write(text) {
+			output += text;
+		},
+	});
+	expect(code).toBe(0);
+	expect(output).not.toContain("的要求");
+	const cli = await launchTui(root, [() => answer("乙完成")], args);
+	try {
+		expect(cli.screen.text).toMatch(/cancelled.*乙.*待续接补充：乙的要求.*cancelled.*甲.*待续接补充：甲的要求/s);
+		cli.screen.send("/continue\r");
+		await cli.visible("乙完成");
+		expect(cli.screen.text).toContain("待续接补充：甲的要求");
+		expect(cli.screen.text).not.toContain("待续接补充：乙的要求");
+		expect(cli.model.requests[0]?.messages.at(-1)?.content).toBe("乙的要求");
+	} finally {
+		await cli.exit();
+	}
+}, 15000);
+
+// #12
+it("长会话菜单的选中项始终在可见窗口内", async () => {
+	for (let i = 0; i < 36; i++) {
+		await store.create({
+			schemaVersion: 1,
+			sessionId: `s${i}`,
+			workspaceRoot: await realpath(root),
+			createdAt: timestamp,
+			updatedAt: timestamp,
+		});
+	}
+	const { screen, visible, exit } = await launchTui(root, [], ["--session", "old"]);
+	try {
+		screen.send("/resume\r");
+		await visible("等待选择");
+		const viewport = () => screen.text.split("\n").slice(-screen.rows).join("\n");
+		expect(viewport()).toContain("› 1. old");
+		screen.key("\x1b[A");
+		await vi.waitFor(() => expect(viewport()).toContain("› 37. s9"));
+		screen.key("\x1b");
+		await visible("已取消选择会话");
+	} finally {
+		await exit();
+	}
+});
 
 // #12、#13
 it("会话菜单独占方向键，切换后可调回该会话已接收的补充，普通提问不消耗它", async () => {
@@ -187,6 +266,8 @@ it("旧会话缺少执行证据时核查字面路径，提示核查 Bash，恢�
 	const cli = await launchTui(root, [() => answer("核查结束")], args);
 	try {
 		expect(cli.screen.text).toContain("执行记录缺失");
+		expect(cli.screen.text).toContain("先读取当前文件确认状态");
+		expect(cli.screen.text).toContain("2 项操作待核查");
 		expect(cli.screen.text).toContain("结果未知");
 		expect(cli.model.requests).toHaveLength(0);
 		cli.screen.send("/continue\r");
@@ -210,6 +291,28 @@ it("旧会话缺少执行证据时核查字面路径，提示核查 Bash，恢�
 		await reopened.exit();
 	}
 }, 15000);
+
+// #13
+it("旧调用参数损坏仍能恢复卡片，核查失败时不请求模型", async () => {
+	const runId = "broken";
+	await store.appendBatch([
+		{ ...common, runId, entryId: "start", type: "run_start", payload: { limits: RUN_DEFAULTS } },
+		{ ...commit({ role: "user", messageId: "task", content: "修改文件", createdAt: timestamp }), runId },
+		{
+			...commit({ ...answer("").message, toolCalls: [{ toolName: "edit", toolCallId: "e", argumentsJson: "{" }] }),
+			runId,
+		},
+	]);
+	const cli = await launchTui(root, [], ["--session", "old"]);
+	try {
+		expect(cli.screen.text).toContain("Edit · 结果未知");
+		cli.screen.send("/continue\r");
+		await cli.visible("无法核查上次 edit，工具参数无效");
+		expect(cli.model.requests).toHaveLength(0);
+	} finally {
+		await cli.exit();
+	}
+});
 
 // #13
 it("压缩并写文件后取消，重启等待显式续接，再次取消后合并补充和草稿各一次", async () => {

@@ -9,16 +9,18 @@ import {
 	type Terminal,
 	Text,
 	TuiMainScreen,
+	truncateToWidth,
 } from "@earendil-works/pi-tui";
 import manifest from "../../package.json" with { type: "json" };
 import { effectiveEffort } from "../config/defaults.ts";
 import type { InteractionController, InteractionUi } from "../interaction/controller.ts";
+import type { TaskNotice } from "../interaction/transcript.ts";
 import type { EventSink } from "../shared/events.ts";
 import { Conversation } from "./assistant-reply.ts";
 import { createLineUi } from "./line-ui.ts";
 import { pathCompletion } from "./path-completion.ts";
 import { PromptEditor } from "./prompt-editor.ts";
-import { CliRenderer, errorMessage, formatBudget, formatRunUsage } from "./render.ts";
+import { CliRenderer, errorMessage, formatBudget, formatRunUsage, formatTasks } from "./render.ts";
 
 const DEFAULT_APP_KEYBINDINGS = { toggleThinking: "ctrl+t", toggleTools: "ctrl+o", exitEmpty: "ctrl+d" } as const;
 
@@ -56,7 +58,8 @@ export async function startTui(
 		screen.requestRender();
 	}
 	const pending = new Map<string, string>();
-	const saved = new Map<string, string>();
+	let unfinished: TaskNotice[] = [];
+	let activePrompt = "";
 	const waiting = new Text("", 0, 0);
 	const drafts = new Text("", 0, 0);
 	const editor = new PromptEditor(screen, redact, await pathCompletion(workspaceRoot, redact));
@@ -69,9 +72,9 @@ export async function startTui(
 		new Text(`${title}${branch ? ` · ${redact(branch)}` : ""}\n工作区  ${redact(workspaceRoot)}\n`, 0, 0),
 	);
 	screen.addChild(conversation);
-	screen.addChild(status);
 	screen.addChild(waiting);
 	screen.addChild(drafts);
+	screen.addChild(status);
 	screen.addChild(editor);
 	screen.addChild(footer);
 	// 首帧同步绘制，确保写入失败发生在创建会话和接收输入之前。
@@ -95,14 +98,23 @@ export async function startTui(
 	function renderOptions() {
 		if (!options) return;
 		const { title, choices, first } = options;
-		const rows = choices.map((value, index) => `${selected === index ? "›" : " "} ${index + first}. ${value}`);
+		const count = Math.max(1, Math.min(12, terminal.rows - 9));
+		const start = Math.max(0, Math.min(selected - Math.floor(count / 2), choices.length - count));
+		const rows = choices.slice(start, start + count).map((value, offset) => {
+			const index = start + offset;
+			return truncateToWidth(
+				`${selected === index ? "›" : " "} ${index + first}. ${redact(value).replace(/\s+/gu, " ")}`,
+				terminal.columns,
+			);
+		});
+		if (choices.length > count) rows.push(`${selected + 1} / ${choices.length}`);
 		status.setText(redact([`等待选择 · ${title}`, ...rows, "↑↓ 选择 · Enter 确认 · Esc 取消"].join("\n")));
 		screen.requestRender();
 	}
 	function refreshPending() {
 		waiting.setText(
 			[
-				...Array.from(saved.values(), (text) => `待续接补充：${redact(text)}`),
+				...formatTasks(unfinished).map(redact),
 				...Array.from(pending.values(), (text) => `待应用：${redact(text)}`),
 			].join("\n"),
 		);
@@ -145,10 +157,9 @@ export async function startTui(
 				usage = "本次用量待返回";
 				renderFooter();
 				pending.clear();
-				for (const steer of output.steers) {
-					saved.delete(steer.steerId);
-					pending.set(steer.steerId, steer.content);
-				}
+				activePrompt = unfinished.find((task) => task.runId === output.fromRunId)?.prompt ?? output.prompt;
+				unfinished = unfinished.filter((task) => task.runId !== output.fromRunId);
+				for (const steer of output.steers) pending.set(steer.steerId, steer.content);
 				refreshPending();
 				status.setText("运行中 · /cancel 取消");
 				line(`你：${output.prompt}`);
@@ -163,7 +174,10 @@ export async function startTui(
 				usage = formatRunUsage(output.result);
 				renderFooter();
 				pending.clear();
-				for (const steer of output.result.unappliedSteers) saved.set(steer.steerId, steer.content);
+				const { runId, stopReason, unappliedSteers } = output.result;
+				if (stopReason !== "persistence_error" && (stopReason !== "model_stop" || unappliedSteers.length)) {
+					unfinished.unshift({ runId, reason: stopReason, prompt: activePrompt, steers: unappliedSteers });
+				}
 				refreshPending();
 			}
 			if (output.kind === "session_opened" || output.kind === "session_created") {
@@ -171,10 +185,8 @@ export async function startTui(
 				renderFooter();
 				conversation.open(output.sessionId);
 				pending.clear();
-				saved.clear();
-				if (output.kind === "session_opened") {
-					for (const steer of output.recovery.unappliedSteers) saved.set(steer.steerId, steer.content);
-				}
+				unfinished = output.kind === "session_opened" ? [...(output.transcript?.tasks ?? [])] : [];
+				activePrompt = "";
 				refreshPending();
 				editor.open(output.sessionId, output.kind === "session_opened" ? output.transcript?.inputs : []);
 			}

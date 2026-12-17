@@ -21,6 +21,13 @@ export function formatBudget(estimated: number, budget: number) {
 	return `输入预算预计已用 ${percent}${estimated > budget ? "（超预算）" : ""}`;
 }
 
+export function formatTasks(tasks: Transcript["tasks"]) {
+	return tasks.flatMap(({ prompt, reason, steers }, index) => [
+		`任务中断（${reason}）${index === 0 ? "，输入 /continue 续接" : ""}：${prompt}`,
+		...steers.map((steer) => `待续接补充：${steer.content}`),
+	]);
+}
+
 export function terminalText(text: string): string {
 	return stripVTControlCharacters(text).replace(/\p{Cc}/gu, (character) =>
 		character === "\n" || character === "\t" ? character : "",
@@ -82,7 +89,6 @@ export class CliRenderer {
 		if (report.backupPath) this.line(`会话日志备份 ${report.backupPath}`);
 		if (report.interruptedRunIds.length) this.line(`中断的任务 ${report.interruptedRunIds.join("、")}`);
 		if (report.unappliedSteers.length) this.line(`待续接的补充 ${report.unappliedSteers.length} 条`);
-		for (const steer of report.unappliedSteers) this.line(`待续接补充：${steer.content}`);
 	}
 
 	transcript(messages: Transcript["recent"]) {

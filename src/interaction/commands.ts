@@ -3,7 +3,7 @@ import { DEEPSEEK_MODELS, REASONING_EFFORTS } from "../config/defaults.ts";
 import type { Workspace } from "../platform/workspace.ts";
 import type { ContinuationCheck } from "../session/recovery.ts";
 import type { RunResult } from "../shared/runs.ts";
-import { runToolCall } from "../tool-runtime/prepare-call.ts";
+import { runToolCall, savedToolSummary } from "../tool-runtime/prepare-call.ts";
 import type { ToolRegistry } from "../tool-runtime/registry.ts";
 import { fileToolPath, literalFilePath } from "../tools/path-reference.ts";
 
@@ -50,16 +50,10 @@ export function verifyContinuation(
 				lines.push(`上次 ${call.toolName} 的副作用未知。先核查现状，确认有必要时再发出新调用。`);
 				continue;
 			}
-			let args: unknown;
-			try {
-				args = JSON.parse(call.argumentsJson);
-			} catch {
-				throw new Error(`无法核查上次 ${call.toolName}，工具参数无效`);
-			}
-			if (typeof args !== "object" || args === null || !("path" in args) || typeof args.path !== "string") {
-				throw new Error(`无法核查上次 ${call.toolName}，缺少文件路径`);
-			}
-			const target = call.pathReferences ? fileToolPath(args.path) : args.path;
+			const summary = savedToolSummary(call);
+			if (!summary) throw new Error(`无法核查上次 ${call.toolName}，工具参数无效`);
+			if (summary.path === undefined) throw new Error(`无法核查上次 ${call.toolName}，缺少文件路径`);
+			const target = call.pathReferences ? fileToolPath(summary.path) : summary.path;
 			const display = JSON.stringify(literalFilePath(target));
 			const file = await workspace.resolveFile(target, "write");
 			if (paths.has(file.path)) continue;
