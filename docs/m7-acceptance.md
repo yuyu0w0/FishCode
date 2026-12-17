@@ -4,6 +4,8 @@
 
 ## 离线复验
 
+本次检查中 `test/fixtures/coding-loop` 的三个 `.mjs` 文件使用 LF。Windows 上若 Git 自动转换为 CRLF，Biome 会报告换行差异。可用 `git ls-files --eol -- "*.mjs"` 核对工作区的 `w/lf`，新克隆时可用 `git -c core.autocrlf=false clone -b fishcode-m7 https://github.com/yuyu0w0/FishCode.git` 保留仓库换行。
+
 在 FishCode 仓库根目录运行以下命令。第一条检查格式、代码规范与类型，第二条单独复验编码任务，第三条覆盖 Vitest 配置中的全部离线目录。模型使用脚本或本机服务，文件读写和 Bash 在临时工作区实际执行。
 
 ```powershell
@@ -12,7 +14,7 @@ node node_modules/vitest/vitest.mjs run test/integration/coding-loop.test.ts
 node node_modules/vitest/vitest.mjs run test/config test/model test/tool-runtime test/tools test/agent test/context test/session test/cli test/integration --maxWorkers=4
 ```
 
-检查通过，32 个文件的 636 个测试全部通过。下表按父规格列出证据。
+检查通过，最终全量回归中 32 个文件的 636 个测试全部通过。追加回归时，Bash 执行中提交 `/exit` 的用例曾超过 20 秒时限。单独复跑约 2.1 秒通过，随后全量复跑也通过。未调整时限，未确定该次超时原因。下表按父规格列出证据。
 
 | 场景 | 入口 | 实测结果 |
 | --- | --- | --- |

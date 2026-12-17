@@ -34,6 +34,10 @@ export function batch(...calls: [string, object][]): ModelStep {
 	};
 }
 
+export function waitForText(screen: SimulatedTerminal, timeout = 7000) {
+	return (text: string) => vi.waitFor(() => expect(screen.text).toContain(text), { timeout });
+}
+
 export async function launchTui(
 	root: string,
 	steps: ModelStep[],
@@ -51,7 +55,7 @@ export async function launchTui(
 		input: new PassThrough(),
 		env: { FISHCODE_HOME: join(root, "state"), DEEPSEEK_API_KEY: "offline-key", DEEPSEEK_THINKING: "enabled" },
 	});
-	const visible = (text: string) => vi.waitFor(() => expect(screen.text).toContain(text), { timeout: 7000 });
+	const visible = waitForText(screen);
 	await visible("空闲");
 	return {
 		screen,

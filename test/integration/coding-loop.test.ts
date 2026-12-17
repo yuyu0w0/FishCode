@@ -3,7 +3,7 @@ import { cp, mkdtemp, readdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { runCli } from "../../src/cli/main.ts";
 import type { ModelResponse } from "../../src/model/types.ts";
 import { resolveBash } from "../../src/platform/process-runner.ts";
@@ -11,6 +11,7 @@ import { JsonlStore } from "../../src/session/jsonl-store.ts";
 import type { ToolCall } from "../../src/shared/messages.ts";
 import { type ModelStep, ScriptedModel } from "../helpers/scripted-model.ts";
 import { SimulatedTerminal } from "../helpers/simulated-terminal.ts";
+import { waitForText } from "../helpers/tui-cli.ts";
 
 const fixture = fileURLToPath(new URL("../fixtures/coding-loop/", import.meta.url));
 const source = "src/sum-prices.mjs";
@@ -62,10 +63,12 @@ function runNodeTests(label: string, cwd: string, paths: readonly string[]) {
 	return result;
 }
 
-// #17
-it.each(["--prompt", "TUI"])("%s 完成定位、写测试、修改、失败、修复和验收", runCodingLoop, 45_000);
+type EntryMode = "--prompt" | "TUI";
 
-async function runCodingLoop(mode: string) {
+// #17
+it.each<EntryMode>(["--prompt", "TUI"])("%s 完成定位、写测试、修改、失败、修复和验收", runCodingLoop, 45_000);
+
+async function runCodingLoop(mode: EntryMode) {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "fishcode-coding-loop-")));
 	try {
 		await cp(fixture, root, { recursive: true });
@@ -165,7 +168,7 @@ async function runCodingLoop(mode: string) {
 			writeError: print,
 		});
 		if (screen) {
-			const visible = (text: string) => vi.waitFor(() => expect(screen.text).toContain(text), { timeout: 15000 });
+			const visible = waitForText(screen, 15000);
 			try {
 				await visible("空闲");
 				screen.send("修复 @src/sum");
