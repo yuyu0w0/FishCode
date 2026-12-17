@@ -8,7 +8,6 @@ import {
 	styleText,
 	type Terminal,
 	Text,
-	TuiMainScreen,
 	truncateToWidth,
 } from "@earendil-works/pi-tui";
 import manifest from "../../package.json" with { type: "json" };
@@ -18,6 +17,7 @@ import type { TaskNotice } from "../interaction/transcript.ts";
 import type { EventSink } from "../shared/events.ts";
 import { Conversation } from "./assistant-reply.ts";
 import { createLineUi } from "./line-ui.ts";
+import { MainScreen } from "./main-screen.ts";
 import { pathCompletion } from "./path-completion.ts";
 import { PromptEditor } from "./prompt-editor.ts";
 import { CliRenderer, errorMessage, formatBudget, formatRunUsage, formatTasks } from "./render.ts";
@@ -44,7 +44,7 @@ export async function startTui(
 	} catch {
 		// 普通目录、分离的 HEAD 或不允许启动 Git 时省略分支。
 	}
-	const screen = new TuiMainScreen(terminal, true);
+	const screen = new MainScreen(terminal, true);
 	const conversation = new Conversation(secret, redact);
 	const status = new Text("正在启动", 0, 0);
 	const footer = new Text("", 0, 0);
@@ -74,13 +74,19 @@ export async function startTui(
 	screen.addChild(conversation);
 	screen.addChild(waiting);
 	screen.addChild(drafts);
-	screen.addChild(status);
-	screen.addChild(editor);
+	let options: { title: string; choices: readonly string[]; first: number } | undefined;
+	let selected = 0;
+	screen.addChild({ render: renderStatus, invalidate: () => status.invalidate() });
+	screen.addChild({
+		render: (width) => editor.render(width, terminal.rows - footer.render(width).length),
+		invalidate: () => editor.invalidate(),
+	});
 	screen.addChild(footer);
 	// 首帧同步绘制，确保写入失败发生在创建会话和接收输入之前。
 	try {
 		screen.start();
 		screen.renderNow();
+		screen.onFailure = close;
 	} catch (error) {
 		screen.stop({ preserveScreen: true });
 		throw error;
@@ -93,23 +99,19 @@ export async function startTui(
 	function report(error: unknown) {
 		line(errorMessage(error));
 	}
-	let options: { title: string; choices: readonly string[]; first: number } | undefined;
-	let selected = 0;
-	function renderOptions() {
-		if (!options) return;
+	function renderStatus(width: number) {
+		if (!options) return status.render(width);
 		const { title, choices, first } = options;
-		const count = Math.max(1, Math.min(12, terminal.rows - 9));
+		const count = Math.max(1, Math.min(12, terminal.rows - 8 - footer.render(width).length));
 		const start = Math.max(0, Math.min(selected - Math.floor(count / 2), choices.length - count));
 		const rows = choices.slice(start, start + count).map((value, offset) => {
 			const index = start + offset;
-			return truncateToWidth(
-				`${selected === index ? "›" : " "} ${index + first}. ${redact(value).replace(/\s+/gu, " ")}`,
-				terminal.columns,
-			);
+			return `${selected === index ? "›" : " "} ${index + first}. ${redact(value).replace(/\s+/gu, " ")}`;
 		});
 		if (choices.length > count) rows.push(`${selected + 1} / ${choices.length}`);
-		status.setText(redact([`等待选择 · ${title}`, ...rows, "↑↓ 选择 · Enter 确认 · Esc 取消"].join("\n")));
-		screen.requestRender();
+		return [`等待选择 · ${title}`, ...rows, "↑↓ 选择 · Enter 确认 · Esc 取消"].map((row) =>
+			truncateToWidth(redact(row), width),
+		);
 	}
 	function refreshPending() {
 		waiting.setText(
@@ -202,7 +204,7 @@ export async function startTui(
 					first: 1,
 				};
 				selected = output.choices.indexOf(output.current);
-				renderOptions();
+				screen.requestRender();
 				return;
 			}
 			if (output.kind === "session_menu") {
@@ -212,7 +214,7 @@ export async function startTui(
 				if (output.atStartup) choices.unshift("新建会话");
 				options = { title: "输入会话编号或 ID", choices, first: output.atStartup ? 0 : 1 };
 				selected = output.atStartup ? 1 : 0;
-				renderOptions();
+				screen.requestRender();
 				return;
 			}
 			notices.show(output);
@@ -220,6 +222,8 @@ export async function startTui(
 	};
 	const events: EventSink = {
 		async publish(event) {
+			// 先按会话和运行过滤，迟到的用量与压缩事件也不能改写新会话的状态栏。
+			if (conversation.accept(event)) return screen.requestRender();
 			if (event.type === "context_update") {
 				estimated += event.payload.tokenDelta;
 				if (event.payload.totals) usage = formatRunUsage(event.payload.totals);
@@ -234,8 +238,7 @@ export async function startTui(
 					renderFooter();
 				}
 			}
-			if (conversation.accept(event)) screen.requestRender();
-			else if (event.type === "steer_applied") {
+			if (event.type === "steer_applied") {
 				const { steerId } = event.payload;
 				const text = pending.get(steerId);
 				if (text !== undefined) {
@@ -250,7 +253,7 @@ export async function startTui(
 		ui,
 		events,
 		report,
-		read(controller: InteractionController) {
+		async read(controller: InteractionController) {
 			let choosing = false;
 			editor.onSubmit = (value) => {
 				if (!options) return void controller.submit(value);
@@ -275,7 +278,7 @@ export async function startTui(
 					const up = keys.matches(data, "tui.select.up");
 					if (up || keys.matches(data, "tui.select.down")) {
 						selected = (selected + (up ? -1 : 1) + count) % count;
-						renderOptions();
+						screen.requestRender();
 						return { consume: true };
 					}
 					if (keys.matches(data, "tui.select.confirm")) {
@@ -307,14 +310,13 @@ export async function startTui(
 				return { consume: true };
 			});
 			screen.setFocus(editor);
-			return closed;
+			await closed;
+			if (screen.failure) controller.requestExit();
 		},
 		stop() {
-			try {
-				screen.renderNow();
-			} finally {
-				screen.stop();
-			}
+			screen.renderNow();
+			screen.stop();
+			return screen.failure;
 		},
 	};
 }

@@ -34,13 +34,19 @@ export function batch(...calls: [string, object][]): ModelStep {
 	};
 }
 
-export async function launchTui(root: string, steps: ModelStep[], argv: string[] = []) {
+export async function launchTui(
+	root: string,
+	steps: ModelStep[],
+	argv: string[] = [],
+	writeError?: (text: string) => void,
+) {
 	const screen = new SimulatedTerminal();
 	const model = new ScriptedModel(steps);
 	const result = runCli(argv, {
 		cwd: root,
 		terminal: true,
 		tuiTerminal: screen,
+		...(writeError && { writeError }),
 		model,
 		input: new PassThrough(),
 		env: { FISHCODE_HOME: join(root, "state"), DEEPSEEK_API_KEY: "offline-key", DEEPSEEK_THINKING: "enabled" },

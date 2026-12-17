@@ -1,5 +1,4 @@
 import {
-	type Component,
 	Container,
 	getTerminalColorMode,
 	indexedColor,
@@ -12,6 +11,7 @@ import {
 } from "@earendil-works/pi-tui";
 import type { Transcript } from "../interaction/transcript.ts";
 import type { AgentEvent } from "../shared/events.ts";
+import { CachedMessage } from "./cached-message.ts";
 import { SafeStream } from "./render.ts";
 import { ToolCard } from "./tool-card.ts";
 
@@ -44,7 +44,7 @@ const theme: MarkdownTheme = {
 };
 
 /** 标签独立于 Markdown 源文，避免破坏首行标题、列表或代码块。 */
-class AssistantReply implements Component {
+class AssistantReply extends CachedMessage {
 	private readonly body = new Markdown("", 0, 0, theme);
 	private readonly stream: SafeStream;
 	private content = "";
@@ -56,53 +56,62 @@ class AssistantReply implements Component {
 	private elapsedMs?: number;
 
 	constructor(secret: string, thinking: ThinkingDisplay) {
+		super();
 		this.stream = new SafeStream(secret);
 		this.thinking = thinking;
 		this.reasoningStream = new SafeStream(secret);
 	}
 
 	think(text: string, time: number) {
+		super.invalidate();
 		this.startedAt ??= time;
 		this.reasoning += this.reasoningStream.push(text);
-		this.details.setText(muted(this.reasoning));
 	}
 
 	endThinking(time: number) {
 		if (this.startedAt === undefined || this.elapsedMs !== undefined) return;
+		super.invalidate();
 		this.elapsedMs = Math.max(0, time - this.startedAt);
 		this.reasoning += this.reasoningStream.flush();
-		this.details.setText(muted(this.reasoning));
 	}
 
 	append(text: string) {
+		super.invalidate();
 		this.content += this.stream.push(text);
 		this.body.setText(this.content);
 	}
 
 	finish(committed?: string, reasoning?: string) {
+		super.invalidate();
 		// 增量可能遗漏或分段不完整。以成功保存的原文为准，失败时保留已收到的部分。
 		this.content = committed ?? this.content + this.stream.flush();
 		this.body.setText(this.content);
-		if (reasoning !== undefined) {
-			this.reasoning = reasoning;
-			this.details.setText(muted(reasoning));
-		}
+		if (reasoning !== undefined) this.reasoning = reasoning;
 	}
 
-	invalidate() {
+	override invalidate() {
+		super.invalidate();
 		this.body.invalidate();
 		this.details.invalidate();
 	}
 
-	render(width: number) {
+	protected get displayMode() {
+		if (!this.thinking.enabled || (!this.reasoning && this.startedAt === undefined)) return "hidden";
+		return this.thinking.expanded;
+	}
+
+	protected layout(width: number) {
 		const lines: string[] = [];
-		if (this.thinking.enabled && (this.reasoning || this.startedAt !== undefined)) {
+		if (this.displayMode !== "hidden") {
 			const ms = this.elapsedMs;
 			let label = this.startedAt === undefined ? "思考" : "思考中";
 			if (ms !== undefined) label = `思考 ${ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`}`;
 			const action = this.thinking.expanded ? "折叠" : "展开";
 			lines.push(...new Text(muted(`${label} · Ctrl+T ${action}`), 0, 0).render(width));
-			if (this.thinking.expanded) lines.push(...this.details.render(width));
+			if (this.thinking.expanded) {
+				this.details.setText(muted(this.reasoning));
+				lines.push(...this.details.render(width));
+			}
 		}
 		const label = "FishCode：";
 		const prefix = width > visibleWidth(label) + 1 ? label : "";

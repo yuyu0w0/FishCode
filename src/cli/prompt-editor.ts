@@ -41,6 +41,7 @@ export class PromptEditor {
 	private history: string[] = [];
 	private index = -1;
 	private savedEditor: Editor | undefined;
+	private bottomBorder = "";
 
 	private readonly paths: AutocompleteProvider;
 
@@ -52,7 +53,17 @@ export class PromptEditor {
 	}
 
 	private createEditor() {
-		const editor = new Editor(this.screen, theme, { autocompleteMaxVisible: MAX_PATH_CANDIDATES });
+		const editor = new Editor(
+			this.screen,
+			{
+				...theme,
+				borderColor: (line) => {
+					this.bottomBorder = line;
+					return line;
+				},
+			},
+			{ autocompleteMaxVisible: MAX_PATH_CANDIDATES },
+		);
 		editor.setAutocompleteProvider(this.paths);
 		return editor;
 	}
@@ -113,12 +124,20 @@ export class PromptEditor {
 		return true;
 	}
 
-	render(width: number) {
+	render(width: number, available = this.screen.terminal.rows) {
 		this.editor.focused = this.focused;
 		const text = this.editor.getText();
 		const safe = this.redact(text);
 		const lines = safe === text ? this.editor.render(width) : new Text(safe, 0, 0).render(width);
-		return this.menu ? [...lines, ...this.menu.render(width)] : lines;
+		// Pi 创建路径列表时固定可见行数。缩放时只裁剪下边框之后的候选，保留实际选择。
+		if (!this.menu && !this.editor.isShowingAutocomplete()) return lines;
+		const start = this.menu ? lines.length : lines.lastIndexOf(this.bottomBorder) + 1;
+		if (!start) return lines;
+		const choices = this.menu?.render(width) ?? lines.slice(start);
+		const count = Math.max(1, available - start);
+		const selected = choices.findIndex((row) => row.startsWith("→ "));
+		const offset = Math.max(0, Math.min(selected - Math.floor(count / 2), choices.length - count));
+		return [...lines.slice(0, start), ...choices.slice(offset, offset + count)];
 	}
 
 	handleInput(data: string) {

@@ -182,7 +182,10 @@ it("Bash 末尾预览覆盖旧预览，保留编辑并显示实际退出码", as
 		"sleep 0.15; printf 'phase%s\\n' 2",
 		"while [ ! -f release ]; do sleep 0.05; done; exit 9",
 	].join("\n");
-	const { screen, visible, exit } = await launchTui(root, [batch(["bash", { command, timeout: 12 }]), () => answer()]);
+	const { screen, visible, model, exit } = await launchTui(root, [
+		batch(["bash", { command, timeout: 12 }]),
+		() => answer(),
+	]);
 	try {
 		screen.send("执行\r");
 		await visible("Ctrl+O 展开");
@@ -190,13 +193,19 @@ it("Bash 末尾预览覆盖旧预览，保留编辑并显示实际退出码", as
 		screen.key("\x0f");
 		await visible("phase1");
 		expect(screen.text).toContain("Bash printf");
+		screen.resize(54, 16);
+		screen.send("保留接口\r");
+		await visible("待应用：保留接口");
 		screen.send("草稿");
 		await writeFile(join(root, "second"), "");
 		await visible("phase2");
 		expect(screen.text.match(/phase1/g)).toHaveLength(1);
 		expect(screen.text).toContain("草稿");
+		screen.resize(100, 30);
 		await writeFile(join(root, "release"), "");
 		await visible("任务结束");
+		expect(model.requests[1]?.messages.filter((m) => m.content === "保留接口")).toHaveLength(1);
+		expect(screen.text.match(/保留接口/g)).toHaveLength(1);
 		expect(screen.text).toMatch(/失败 · 退出码 9 · 耗时 \d+ ms/);
 		expect(screen.output).not.toContain("offline-key");
 	} finally {

@@ -1,6 +1,7 @@
-import { type Component, Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import type { ToolStart } from "../shared/events.ts";
 import type { ToolResult } from "../shared/tools.ts";
+import { CachedMessage } from "./cached-message.ts";
 
 const states = { success: "成功", error: "失败", cancelled: "已取消", not_started: "未启动", unknown: "结果未知" };
 const effects = { none: "无副作用", applied: "副作用已发生", unknown: "副作用未知" };
@@ -10,7 +11,7 @@ function title(name: string, target?: string) {
 	return name.charAt(0).toUpperCase() + name.slice(1) + (target ? ` ${target}` : "");
 }
 
-export class ToolCard implements Component {
+export class ToolCard extends CachedMessage {
 	private readonly display: { expanded: boolean };
 	private readonly redact: (text: string) => string;
 	private readonly header = new Text("", 0, 0);
@@ -21,11 +22,13 @@ export class ToolCard implements Component {
 	private compact: { label: string; suffix: string } | undefined;
 
 	constructor(display: { expanded: boolean }, redact: (text: string) => string) {
+		super();
 		this.display = display;
 		this.redact = redact;
 	}
 
 	private setHeader(state: string, details: string, log = "") {
+		super.invalidate();
 		const { toolName } = this;
 		const fold = toolName === "bash" || toolName === "read";
 		this.compact = fold
@@ -51,6 +54,7 @@ export class ToolCard implements Component {
 	}
 
 	preview(content: string) {
+		super.invalidate();
 		this.body.setText(this.redact(content.trimEnd()));
 	}
 
@@ -103,12 +107,17 @@ export class ToolCard implements Component {
 		this.preview(body);
 	}
 
-	invalidate() {
+	override invalidate() {
+		super.invalidate();
 		this.header.invalidate();
 		this.body.invalidate();
 	}
 
-	render(width: number) {
+	protected get displayMode() {
+		return this.display.expanded;
+	}
+
+	protected layout(width: number) {
 		// 折叠时跳过正文排版，实时输出仅更新展开后可见的内容。
 		if (this.compact && !this.display.expanded) {
 			const { label, suffix } = this.compact;

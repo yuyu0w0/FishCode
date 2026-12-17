@@ -3,8 +3,8 @@ import xterm from "@xterm/headless";
 
 /** 用终端模拟器还原光标移动、覆盖和换行后的可见内容。 */
 export class SimulatedTerminal implements Terminal {
-	readonly columns = 100;
-	readonly rows = 30;
+	columns = 100;
+	rows = 30;
 	readonly kittyProtocolActive = false;
 	// 保留一整份展开后的 Bash 输出（最多 2000 行）和前后的对话。
 	private readonly screen = new xterm.Terminal({
@@ -14,6 +14,7 @@ export class SimulatedTerminal implements Terminal {
 		allowProposedApi: true,
 	});
 	private onInput?: (data: string) => void;
+	private onResize?: () => void;
 	cursorVisible = true;
 	output = "";
 
@@ -28,11 +29,19 @@ export class SimulatedTerminal implements Terminal {
 		);
 	}
 
-	start(onInput: (data: string) => void) {
+	start(onInput: (data: string) => void, onResize?: () => void) {
 		this.onInput = onInput;
+		if (onResize) this.onResize = onResize;
+	}
+	resize(columns: number, rows: number) {
+		this.columns = columns;
+		this.rows = rows;
+		this.screen.resize(columns, rows);
+		this.onResize?.();
 	}
 	stop() {
 		delete this.onInput;
+		delete this.onResize;
 	}
 	send(value: string) {
 		for (const key of value) this.key(key);

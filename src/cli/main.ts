@@ -230,7 +230,8 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 				readline.on("SIGINT", interrupt);
 				await new Promise<void>((done) => readline.once("close", done));
 			}
-			return await controller.settle();
+			const status = await controller.settle();
+			return tui?.stop() ? 1 : status;
 		} finally {
 			signals.off("SIGINT", interrupt);
 			closeInput();
@@ -241,7 +242,8 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
 			? 2
 			: 1;
 	} finally {
-		tui?.stop();
+		const failure = tui?.stop();
+		if (failure) writeError(`TUI 渲染失败，已停止交互。 ${redact(failure.message)}\n`);
 	}
 }
 

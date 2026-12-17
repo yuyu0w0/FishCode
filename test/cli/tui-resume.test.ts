@@ -97,8 +97,13 @@ it("长会话菜单的选中项始终在可见窗口内", async () => {
 		await visible("等待选择");
 		const viewport = () => screen.text.split("\n").slice(-screen.rows).join("\n");
 		expect(viewport()).toContain("› 1. old");
+		screen.resize(52, 12);
+		await vi.waitFor(() => expect(viewport()).toContain("› 1. old"));
+		expect(viewport()).toContain("1 / 37");
 		screen.key("\x1b[A");
 		await vi.waitFor(() => expect(viewport()).toContain("› 37. s9"));
+		screen.resize(100, 30);
+		await vi.waitFor(() => expect(viewport()).toContain("26. "));
 		screen.key("\x1b");
 		await visible("已取消选择会话");
 	} finally {
@@ -325,11 +330,15 @@ it("压缩并写文件后取消，重启等待显式续接，再次取消后合�
 	);
 	const args = ["--session", "old"];
 	const gate = pause();
+	const summary = pause();
 	const first = await launchTui(
 		root,
 		[
 			() => answer("旧回答", "长".repeat(13000)),
-			() => answer(SUMMARY_SECTIONS.map(([title]) => `## ${title}\n已压缩`).join("\n")),
+			async () => {
+				await summary.wait;
+				return answer(SUMMARY_SECTIONS.map(([title]) => `## ${title}\n已压缩`).join("\n"));
+			},
 			batch(["write", { path: "result", content: "v1" }]),
 			async () => {
 				await gate.wait;
@@ -342,15 +351,24 @@ it("压缩并写文件后取消，重启等待显式续接，再次取消后合�
 		first.screen.send("旧问题\r");
 		await first.visible("任务结束 model_stop");
 		first.screen.send("生成文件\r");
+		await first.visible("正在压缩上下文");
+		first.screen.resize(54, 17);
+		first.screen.send("保留");
+		await first.visible("保留");
+		expect(first.screen.text).toContain("正在压缩上下文");
+		summary.release();
 		await vi.waitFor(
 			() => expect(first.model.requests.map((r) => r.purpose)).toEqual(["agent", "summary", "agent", "agent"]),
 			{ timeout: 5000 },
 		);
-		first.screen.send("保留接口\r\x03");
+		await first.visible("上下文压缩完成");
+		first.screen.resize(100, 30);
+		first.screen.send("接口\r\x03");
 		await first.visible("正在收尾");
 		gate.release();
 		await first.visible("任务结束 cancelled");
 	} finally {
+		summary.release();
 		gate.release();
 		await first.exit();
 	}
