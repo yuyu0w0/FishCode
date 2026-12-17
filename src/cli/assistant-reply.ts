@@ -10,8 +10,8 @@ import {
 	type TextStyle,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
+import type { Transcript } from "../interaction/transcript.ts";
 import type { AgentEvent } from "../shared/events.ts";
-import type { Message } from "../shared/messages.ts";
 import { SafeStream } from "./render.ts";
 import { ToolCard } from "./tool-card.ts";
 
@@ -159,8 +159,15 @@ export class Conversation extends Container {
 		return reply;
 	}
 
-	transcript(messages: readonly Message[]) {
+	transcript(messages: Transcript["recent"]) {
 		for (const message of messages) {
+			if (message.role === "tool") {
+				const card = new ToolCard(this.tools, this.redact);
+				card.start(message.start);
+				if (message.result) card.finish(message.result, message.logUnavailable);
+				else card.missing(message.content);
+				this.addChild(card);
+			}
 			if (message.role === "user") this.addChild(new Text(this.redact(`你：${message.content}`), 0, 0));
 			if (message.role === "assistant" && (message.content || message.reasoningContent)) {
 				this.addReply().finish(this.redact(message.content ?? ""), this.redact(message.reasoningContent ?? ""));

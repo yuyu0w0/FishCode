@@ -54,12 +54,13 @@ export class ToolCard implements Component {
 		this.body.setText(this.redact(content.trimEnd()));
 	}
 
-	missing() {
-		const state = "结果未知 · 副作用未知";
+	missing(content?: string) {
+		const state = content === undefined ? "结果未知 · 副作用未知" : "执行记录缺失 · 结果未知";
 		this.setHeader(state, `${this.label} · ${state}`);
+		if (content !== undefined) this.preview(content);
 	}
 
-	finish(result: ToolResult) {
+	finish(result: ToolResult, logUnavailable = false) {
 		const { toolName, status, sideEffectStatus, details, content } = result;
 		this.toolName = toolName;
 		const path = typeof details?.path === "string" ? details.path : undefined;
@@ -75,7 +76,8 @@ export class ToolCard implements Component {
 				typeof exitCode === "number" && exitCode !== 0 && details.stopReason === null && logComplete === true;
 			if (result.error && !exitFailure) parts.push(result.error.message);
 			if (truncated) parts.push("输出已截断");
-			if (typeof logPath === "string") log = `\n${logComplete ? "完整日志" : "部分日志"}：${logPath}`;
+			if (logUnavailable) log = "\n临时日志已失效，仅展示已保存的预览";
+			else if (typeof logPath === "string") log = `\n${logComplete ? "完整日志" : "部分日志"}：${logPath}`;
 			body = details.output;
 		} else if (toolName === "write" && status !== "success" && details) {
 			if (details.parentsCreated === true) parts.push("已创建父目录");

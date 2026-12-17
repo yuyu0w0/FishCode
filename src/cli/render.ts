@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
+import type { Transcript } from "../interaction/transcript.ts";
 import type { AgentEvent } from "../shared/events.ts";
-import type { Message, TokenUsage } from "../shared/messages.ts";
+import type { TokenUsage } from "../shared/messages.ts";
 import type { RunResult } from "../shared/runs.ts";
 import type { SessionRecovery } from "../shared/sessions.ts";
 
@@ -81,9 +82,10 @@ export class CliRenderer {
 		if (report.backupPath) this.line(`会话日志备份 ${report.backupPath}`);
 		if (report.interruptedRunIds.length) this.line(`中断的任务 ${report.interruptedRunIds.join("、")}`);
 		if (report.unappliedSteers.length) this.line(`待续接的补充 ${report.unappliedSteers.length} 条`);
+		for (const steer of report.unappliedSteers) this.line(`待续接补充：${steer.content}`);
 	}
 
-	transcript(messages: readonly Message[]) {
+	transcript(messages: Transcript["recent"]) {
 		for (const message of messages) {
 			if (message.role === "user") this.line(`你：${message.content}`);
 			else if (message.role === "assistant" && message.content?.trim()) this.line(`FishCode：${message.content}`);

@@ -35,6 +35,12 @@ export class SessionManager implements HistoryStore {
 		return buildSnapshot(sessionId, await this.store.readEntries(sessionId));
 	}
 
+	/** 只限制界面回显，预算和下次运行仍使用完整快照。 */
+	async readSession(sessionId: string) {
+		const entries = await this.store.readEntries(sessionId);
+		return { snapshot: buildSnapshot(sessionId, entries), entries };
+	}
+
 	async readContextStatus(sessionId: string): Promise<{ usage: TokenUsage | null; snapshot: HistorySnapshot }> {
 		const entries = await this.store.readEntries(sessionId);
 		const snapshot = buildSnapshot(sessionId, entries);

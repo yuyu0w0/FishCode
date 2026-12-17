@@ -115,13 +115,16 @@ export function findContinuation(entries: readonly SessionEntry[], recovery: Ses
 			if (owner?.rootId !== run.rootId) continue;
 			const { message, execution } = entry.payload;
 			if (message.role === "assistant") calls = message.toolCalls;
-			if (message.role === "tool" && (execution?.status === "unknown" || execution?.sideEffectStatus === "unknown")) {
+			if (
+				message.role === "tool" &&
+				(!execution || execution.status === "unknown" || execution.sideEffectStatus === "unknown")
+			) {
 				const call = calls.find((call) => call.toolCallId === message.toolCallId);
 				if (call) checks.push({ ...call, pathReferences: owner.pathReferences });
 			}
 		}
 		const runIds = [...runs].filter(([, member]) => member.rootId === run.rootId).map(([id]) => id);
-		return { runId, runIds, prompt, steers, checks };
+		return { runId, runIds, prompt, steers, checks, result: run.result };
 	}
 	return null;
 }

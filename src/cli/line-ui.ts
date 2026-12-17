@@ -40,7 +40,7 @@ export function createLineUi({ renderer, prompt, report, close }: LineUiHooks): 
 				case "session_opened":
 					renderer.line(`已打开会话 ${output.sessionId}`);
 					renderer.recovery(output.recovery);
-					if (output.messages) renderer.transcript(output.messages);
+					if (output.transcript) renderer.transcript(output.transcript.recent);
 					break;
 				case "session_created":
 					renderer.line(`已创建会话 ${output.sessionId}`);

@@ -12,7 +12,7 @@ import {
 } from "@earendil-works/pi-tui";
 import manifest from "../../package.json" with { type: "json" };
 import { effectiveEffort } from "../config/defaults.ts";
-import type { InteractionController, InteractionOutput, InteractionUi } from "../interaction/controller.ts";
+import type { InteractionController, InteractionUi } from "../interaction/controller.ts";
 import type { EventSink } from "../shared/events.ts";
 import { Conversation } from "./assistant-reply.ts";
 import { createLineUi } from "./line-ui.ts";
@@ -56,6 +56,7 @@ export async function startTui(
 		screen.requestRender();
 	}
 	const pending = new Map<string, string>();
+	const saved = new Map<string, string>();
 	const waiting = new Text("", 0, 0);
 	const drafts = new Text("", 0, 0);
 	const editor = new PromptEditor(screen, redact, await pathCompletion(workspaceRoot, redact));
@@ -89,26 +90,25 @@ export async function startTui(
 	function report(error: unknown) {
 		line(errorMessage(error));
 	}
-	let selecting = false;
-	let options: Extract<InteractionOutput, { kind: "option_menu" }> | undefined;
+	let options: { title: string; choices: readonly string[]; first: number } | undefined;
 	let selected = 0;
 	function renderOptions() {
 		if (!options) return;
-		const { menu, choices, current } = options;
-		const title = menu === "model" ? "选择模型" : "选择推理强度，off 关闭思考";
-		const rows = choices.map(
-			(value, index) =>
-				`${selected === index ? "›" : " "} ${index + 1}. ${value}${value === current ? "（当前）" : ""}`,
-		);
+		const { title, choices, first } = options;
+		const rows = choices.map((value, index) => `${selected === index ? "›" : " "} ${index + first}. ${value}`);
 		status.setText(redact([`等待选择 · ${title}`, ...rows, "↑↓ 选择 · Enter 确认 · Esc 取消"].join("\n")));
 		screen.requestRender();
 	}
 	function refreshPending() {
-		waiting.setText(Array.from(pending.values(), (text) => `待应用：${redact(text)}`).join("\n"));
+		waiting.setText(
+			[
+				...Array.from(saved.values(), (text) => `待续接补充：${redact(text)}`),
+				...Array.from(pending.values(), (text) => `待应用：${redact(text)}`),
+			].join("\n"),
+		);
 		screen.requestRender();
 	}
 	function ready() {
-		selecting = false;
 		options = undefined;
 		status.setText("空闲 · /help 帮助 · /exit 退出");
 		screen.requestRender();
@@ -145,7 +145,10 @@ export async function startTui(
 				usage = "本次用量待返回";
 				renderFooter();
 				pending.clear();
-				for (const steer of output.steers) pending.set(steer.steerId, steer.content);
+				for (const steer of output.steers) {
+					saved.delete(steer.steerId);
+					pending.set(steer.steerId, steer.content);
+				}
 				refreshPending();
 				status.setText("运行中 · /cancel 取消");
 				line(`你：${output.prompt}`);
@@ -160,29 +163,45 @@ export async function startTui(
 				usage = formatRunUsage(output.result);
 				renderFooter();
 				pending.clear();
+				for (const steer of output.result.unappliedSteers) saved.set(steer.steerId, steer.content);
 				refreshPending();
 			}
 			if (output.kind === "session_opened" || output.kind === "session_created") {
 				usage = "";
 				renderFooter();
 				conversation.open(output.sessionId);
-				editor.open(output.sessionId);
+				pending.clear();
+				saved.clear();
+				if (output.kind === "session_opened") {
+					for (const steer of output.recovery.unappliedSteers) saved.set(steer.steerId, steer.content);
+				}
+				refreshPending();
+				editor.open(output.sessionId, output.kind === "session_opened" ? output.transcript?.inputs : []);
 			}
 			if (output.kind === "session_opened") {
-				notices.show({ ...output, messages: null });
-				if (output.messages) conversation.transcript(output.messages);
+				notices.show({ ...output, transcript: null, recovery: { ...output.recovery, unappliedSteers: [] } });
+				if (output.transcript) conversation.transcript(output.transcript.recent);
 				return;
 			}
 			if (output.kind === "option_menu") {
-				selecting = true;
-				options = output;
+				options = {
+					title: output.menu === "model" ? "选择模型" : "选择推理强度，off 关闭思考",
+					choices: output.choices.map((value) => (value === output.current ? `${value}（当前）` : value)),
+					first: 1,
+				};
 				selected = output.choices.indexOf(output.current);
 				renderOptions();
 				return;
 			}
 			if (output.kind === "session_menu") {
-				selecting = true;
-				status.setText("等待选择");
+				const choices = output.sessions.map(
+					(item) => `${item.sessionId}  ${item.lastRecordedAt}  ${item.preview || "空会话"}`,
+				);
+				if (output.atStartup) choices.unshift("新建会话");
+				options = { title: "输入会话编号或 ID", choices, first: output.atStartup ? 0 : 1 };
+				selected = output.atStartup ? 1 : 0;
+				renderOptions();
+				return;
 			}
 			notices.show(output);
 		},
@@ -229,7 +248,7 @@ export async function startTui(
 				});
 			};
 			editor.onEscape = () => {
-				if (selecting) editor.onSubmit?.("/cancel");
+				if (options) editor.onSubmit?.("/cancel");
 			};
 			let cleared = false;
 			screen.addInputListener((data) => {
@@ -248,7 +267,7 @@ export async function startTui(
 						return { consume: true };
 					}
 					if (keys.matches(data, "tui.select.confirm")) {
-						editor.onSubmit?.(String(selected + 1));
+						editor.onSubmit?.(String(selected + options.first));
 						return { consume: true };
 					}
 				}

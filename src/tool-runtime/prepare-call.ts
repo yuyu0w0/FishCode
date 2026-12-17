@@ -126,7 +126,15 @@ export function prepareToolCall(registry: ToolRegistry, call: ToolCall): ToolPre
 }
 
 /** 只投影展示需要的字段，不转发写入正文和编辑参数。 */
-function startSummary({ toolName, toolCallId, arguments: args }: PreparedToolCall): ToolStart {
+export function startSummary({
+	toolName,
+	toolCallId,
+	arguments: args,
+}: {
+	toolName: string;
+	toolCallId: string;
+	arguments: unknown;
+}): ToolStart {
 	const identity = { toolCallId, toolName };
 	if (!args || typeof args !== "object") return identity;
 	if (toolName === "bash" && "command" in args && typeof args.command === "string") {

@@ -5,6 +5,7 @@ import { DEEPSEEK_MODELS, effectiveEffort, type ModelPreferences, type ResolvedC
 import type { DefaultContextManager } from "../context/manager.ts";
 import type { Workspace } from "../platform/workspace.ts";
 import type { JsonlStore } from "../session/jsonl-store.ts";
+import { findContinuation } from "../session/recovery.ts";
 import type { SessionManager } from "../session/session-manager.ts";
 import type { ContextResult, HistorySnapshot } from "../shared/context.ts";
 import type { Message, TokenUsage } from "../shared/messages.ts";
@@ -12,6 +13,7 @@ import type { RunResult, SteerMessage } from "../shared/runs.ts";
 import type { SessionRecovery } from "../shared/sessions.ts";
 import type { ToolRegistry } from "../tool-runtime/registry.ts";
 import { COMMAND_HELP, EFFORT_CHOICES, exitCode, verifyContinuation } from "./commands.ts";
+import { buildTranscript, type Transcript } from "./transcript.ts";
 
 export type SessionList = Awaited<ReturnType<JsonlStore["listSessions"]>>;
 export type ModelOptions = ModelPreferences & NonNullable<AgentRunInput["modelOptions"]>;
@@ -32,7 +34,7 @@ export type InteractionOutput =
 			readonly kind: "session_opened";
 			readonly sessionId: string;
 			readonly recovery: SessionRecovery;
-			readonly messages: readonly Message[] | null;
+			readonly transcript: Transcript | null;
 	  }
 	| { readonly kind: "session_created"; readonly sessionId: string }
 	| {
@@ -151,9 +153,31 @@ export class InteractionController {
 			throw Object.assign(new Error("指定的会话属于另一个工作区"), { code: "config_error" });
 		}
 		const recovery = await history.recover(id);
-		const snapshot = showHistory ? await history.readSnapshot(id) : undefined;
-		if (snapshot && this.deps.ui.showBudget) this.deps.ui.showBudget(this.modelOptions, this.inspect(snapshot));
-		this.show({ kind: "session_opened", sessionId: id, recovery, messages: snapshot?.messages ?? null });
+		const view = showHistory ? await history.readSession(id) : null;
+		const transcript = view && (await buildTranscript(view.entries));
+		if (view && this.deps.ui.showBudget) this.deps.ui.showBudget(this.modelOptions, this.inspect(view.snapshot));
+		const task = view && findContinuation(view.entries, recovery);
+		const continued = new Set(
+			view?.entries.flatMap((entry) =>
+				entry.type === "run_start" && entry.payload.continuedFromRunId ? [entry.payload.continuedFromRunId] : [],
+			),
+		);
+		const hints = [...recovery.hints];
+		if (task) {
+			const { result, prompt } = task;
+			const reason = result ? result.stopReason + (result.error ? `，${result.error.message}` : "") : "缺少结束记录";
+			hints.push(`任务中断（${reason}），输入 /continue 续接：${prompt}`);
+		}
+		this.show({
+			kind: "session_opened",
+			sessionId: id,
+			transcript,
+			recovery: {
+				...recovery,
+				hints,
+				interruptedRunIds: recovery.interruptedRunIds.filter((id) => !continued.has(id)),
+			},
+		});
 	}
 
 	async createSession(id: string) {

@@ -60,9 +60,10 @@ export class PromptEditor {
 		this.editor.invalidate();
 	}
 
-	open(sessionId: string) {
+	open(sessionId: string, inputs: readonly string[] = []) {
 		this.clear();
-		this.history = this.histories.get(sessionId) ?? [];
+		// 同一进程内还可调回收尾时拒收的草稿。
+		this.history = this.histories.get(sessionId) ?? inputs.toReversed();
 		this.histories.set(sessionId, this.history);
 	}
 
