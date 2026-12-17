@@ -19,6 +19,7 @@ async function terminateWindowsTree(pids: readonly number[]): Promise<void> {
 	try {
 		await execFileAsync(executable, ["/T", "/F", ...pids.flatMap((pid) => ["/PID", String(pid)])], {
 			windowsHide: true,
+			timeout: 5000,
 		});
 	} catch (cause) {
 		// 多个 PID 可能属于同一个 Windows 进程树，较早的终止操作可能已关闭后面的目标。
@@ -97,7 +98,18 @@ export async function terminateGitBashTree(
 	for (const record of records) {
 		if (record.winPid > 0 && related.has(record.pid)) pids.add(record.winPid);
 	}
-	if (pids.size > 0) await terminateWindowsTree([...pids]);
+	if (!pids.size) return;
+	await terminateWindowsTree([...pids]);
+	// 循环启动短进程时，第一次快照和终止之间可能出现新成员。只复查原独立进程组。
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const members = (await readMsysProcesses(psPath, env)).filter((record) => record.pgid === group.pgid);
+		if (!members.length) return;
+		if (members.some((record) => record.pid === group.pid && record.winPid !== group.winPid))
+			throw new Error("Git Bash 进程组已被复用，停止清理");
+		if (attempt === 2) throw new Error("Git Bash 进程组仍有活动进程");
+		const remaining = members.map((record) => record.winPid).filter((pid) => pid > 0);
+		if (remaining.length) await terminateWindowsTree(remaining);
+	}
 }
 
 /** 仅终止由运行器启动的进程。POSIX 子进程必须是独立进程组的组长。 */

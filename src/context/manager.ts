@@ -186,6 +186,14 @@ export class DefaultContextManager implements ContextManager {
 				suggestedCoveredThroughMessageId,
 			});
 		}
-		return { historyVersion, messages, checkpoint, estimatedInputTokens, inputBudgetTokens };
+		const coveredPendingTokens = coveredPendingUsers.reduce((sum, message) => sum + estimateMessageTokens(message), 0);
+		return {
+			historyVersion,
+			messages,
+			checkpoint,
+			estimatedInputTokens,
+			inputBudgetTokens,
+			...(coveredPendingTokens ? { coveredPendingTokens } : {}),
+		};
 	}
 }

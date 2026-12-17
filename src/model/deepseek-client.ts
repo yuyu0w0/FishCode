@@ -124,7 +124,7 @@ export class DeepSeekClient implements ModelClient {
 	async generate(request: ModelRequest, options: GenerateOptions = {}): Promise<ModelResponse> {
 		// 每次调用独立保存标识、累积状态和取消控制器，避免并发请求相互影响。
 		const controller = new AbortController();
-		const attemptId = randomUUID();
+		const attempt = { requestId: request.requestId, attemptId: randomUUID(), purpose: request.purpose ?? "agent" };
 		const messageId = randomUUID();
 		const createdAt = new Date().toISOString();
 		let content: string | null = null;
@@ -217,9 +217,7 @@ export class DeepSeekClient implements ModelClient {
 			await emit({
 				type: "model_end",
 				payload: {
-					requestId: request.requestId,
-					attemptId,
-					purpose: request.purpose ?? "agent",
+					...attempt,
 					finishReason,
 					usage: { ...usage },
 				},
@@ -261,12 +259,7 @@ export class DeepSeekClient implements ModelClient {
 					reasoningContent = (reasoningContent ?? "") + chunk.reasoningContent;
 					await emit({
 						type: "model_delta",
-						payload: {
-							requestId: request.requestId,
-							attemptId,
-							channel: "reasoningContent",
-							text: chunk.reasoningContent,
-						},
+						payload: { ...attempt, channel: "reasoningContent", text: chunk.reasoningContent },
 					});
 					checkAbort();
 				}
@@ -274,7 +267,7 @@ export class DeepSeekClient implements ModelClient {
 					content = (content ?? "") + chunk.content;
 					await emit({
 						type: "model_delta",
-						payload: { requestId: request.requestId, attemptId, channel: "content", text: chunk.content },
+						payload: { ...attempt, channel: "content", text: chunk.content },
 					});
 					checkAbort();
 				}

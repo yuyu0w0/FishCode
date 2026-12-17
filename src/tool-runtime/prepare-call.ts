@@ -1,4 +1,5 @@
 import type { AppError, JsonObject } from "../shared/errors.ts";
+import type { ToolStart } from "../shared/events.ts";
 import type { ToolCall } from "../shared/messages.ts";
 import type { PreparedToolCall, ToolExecutionContext, ToolResult } from "../shared/tools.ts";
 import { type RegisteredTool, type ToolRegistry, UnvalidatedArgumentsError } from "./registry.ts";
@@ -19,7 +20,7 @@ export interface ToolCallHooks {
 		context: ToolExecutionContext,
 	) => BeforeToolCallDecision | Promise<BeforeToolCallDecision>;
 	/** 最终参数校验通过后、同步进入工具实现前记录启动。 */
-	readonly onToolStart?: (call: Pick<PreparedToolCall, "toolCallId" | "toolName">) => void;
+	readonly onToolStart?: (call: ToolStart) => void;
 	readonly afterToolCall?: (result: ToolResult, context: ToolExecutionContext) => void | Promise<void>;
 }
 
@@ -76,7 +77,16 @@ function failureResult(
 	};
 }
 
-/** 唯一解析模型参数 JSON 的入口；准备阶段不调用钩子，也不启动工具。 */
+/** JSON 不会产生 undefined，用它区分语法错误和合法的 null 或标量。 */
+function parseArguments(call: ToolCall): unknown {
+	try {
+		return JSON.parse(call.argumentsJson);
+	} catch {
+		return undefined;
+	}
+}
+
+/** 准备阶段不调用钩子，也不启动工具。 */
 export function prepareToolCall(registry: ToolRegistry, call: ToolCall): ToolPreparation {
 	const tool = registry.get(call.toolName);
 	if (!tool) {
@@ -85,10 +95,8 @@ export function prepareToolCall(registry: ToolRegistry, call: ToolCall): ToolPre
 			result: failureResult(call, callError(`未注册工具：${call.toolName}`, { stage: "lookup" })),
 		};
 	}
-	let arguments_: unknown;
-	try {
-		arguments_ = JSON.parse(call.argumentsJson);
-	} catch {
+	const arguments_ = parseArguments(call);
+	if (arguments_ === undefined) {
 		return {
 			ok: false,
 			result: failureResult(call, callError("工具参数必须是合法的 JSON 对象", { stage: "json" })),
@@ -124,6 +132,29 @@ export function prepareToolCall(registry: ToolRegistry, call: ToolCall): ToolPre
 	};
 }
 
+/** 只投影展示需要的字段，不转发写入正文和编辑参数。 */
+function startSummary({ toolName, toolCallId }: Pick<ToolCall, "toolName" | "toolCallId">, args: unknown): ToolStart {
+	const identity = { toolCallId, toolName };
+	if (!args || typeof args !== "object") return identity;
+	if (toolName === "bash" && "command" in args && typeof args.command === "string") {
+		return { ...identity, command: args.command };
+	}
+	if (!("path" in args) || typeof args.path !== "string") return identity;
+	if (toolName !== "read") return { ...identity, path: args.path };
+	return {
+		...identity,
+		path: args.path,
+		...("offset" in args && typeof args.offset === "number" ? { offset: args.offset } : {}),
+		...("limit" in args && typeof args.limit === "number" ? { limit: args.limit } : {}),
+	};
+}
+
+/** 旧调用只提取可辨认的目标，不按当前工具定义重新准备或执行。 */
+export function savedToolSummary(call: ToolCall): ToolStart | null {
+	const args = parseArguments(call);
+	return args === undefined ? null : startSummary(call, args);
+}
+
 /** 在调度器授予执行名额后调用；取消只通知工具，必须等待实际操作完成清理。 */
 export async function executePreparedToolCall(
 	prepared: ReadyToolCall,
@@ -155,7 +186,7 @@ export async function executePreparedToolCall(
 		const output = await tool.execute(
 			call.arguments,
 			context,
-			onToolStart ? () => onToolStart({ toolCallId: call.toolCallId, toolName: call.toolName }) : undefined,
+			onToolStart ? () => onToolStart(startSummary(call, call.arguments)) : undefined,
 		);
 		// Error 子类的自定义字段不能由 structuredClone 保留，先投影为共享错误协议。
 		const error = output.error;

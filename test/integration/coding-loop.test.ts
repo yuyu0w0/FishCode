@@ -10,6 +10,8 @@ import { resolveBash } from "../../src/platform/process-runner.ts";
 import { JsonlStore } from "../../src/session/jsonl-store.ts";
 import type { ToolCall } from "../../src/shared/messages.ts";
 import { type ModelStep, ScriptedModel } from "../helpers/scripted-model.ts";
+import { SimulatedTerminal } from "../helpers/simulated-terminal.ts";
+import { waitForText } from "../helpers/tui-cli.ts";
 
 const fixture = fileURLToPath(new URL("../fixtures/coding-loop/", import.meta.url));
 const source = "src/sum-prices.mjs";
@@ -61,13 +63,19 @@ function runNodeTests(label: string, cwd: string, paths: readonly string[]) {
 	return result;
 }
 
-it("固定模型回复驱动真实 CLI 完成定位、写测试、修改、失败、修复和验收", async () => {
+type EntryMode = "--prompt" | "TUI";
+
+// #17
+it.each<EntryMode>(["--prompt", "TUI"])("%s 完成定位、写测试、修改、失败、修复和验收", runCodingLoop, 45_000);
+
+async function runCodingLoop(mode: EntryMode) {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "fishcode-coding-loop-")));
 	try {
 		await cp(fixture, root, { recursive: true });
 		const workspace = join(root, "workspace");
 		const state = join(root, "state");
 		const prompt = await readFile(join(root, "task.md"), "utf8");
+		const screen = mode === "TUI" ? new SimulatedTerminal() : undefined;
 		const initialTest = await readFile(join(workspace, existingTest), "utf8");
 		const bash = await resolveBash({ configuredPath: process.env.FISHCODE_BASH_PATH ?? null });
 		const node = process.execPath.replaceAll("\\", "/").replaceAll("'", "'\\''");
@@ -80,7 +88,7 @@ it("固定模型回复驱动真实 CLI 完成定位、写测试、修改、失�
 
 		const steps = [
 			plannedCall("locate", "bash", { command: "find src -type f" }, source, 0),
-			plannedCall("read-original", "read", { path: source }, brokenReturn),
+			plannedCall("read-original", "read", { path: screen ? `@${source}` : source }, brokenReturn),
 			plannedCall("write-regression", "write", { path: regressionTest, content: regression }, regressionTest),
 			plannedCall(
 				"edit-first",
@@ -142,7 +150,9 @@ it("固定模型回复驱动真实 CLI 完成定位、写测试、修改、失�
 			} satisfies ModelResponse;
 		});
 		const model = new ScriptedModel(script);
-		const exitCode = await runCli(["--workspace", workspace, "--prompt", prompt], {
+		const args = ["--workspace", workspace];
+		if (!screen) args.push("--prompt", prompt);
+		const result = runCli(args, {
 			env: {
 				FISHCODE_HOME: state,
 				FISHCODE_BASH_PATH: bash,
@@ -152,10 +162,45 @@ it("固定模型回复驱动真实 CLI 完成定位、写测试、修改、失�
 				DEEPSEEK_THINKING: "disabled",
 			},
 			model,
-			terminal: false,
+			terminal: !!screen,
+			...(screen && { tuiTerminal: screen }),
 			write: print,
 			writeError: print,
 		});
+		if (screen) {
+			const visible = waitForText(screen, 15000);
+			try {
+				await visible("空闲");
+				screen.send("修复 @src/sum");
+				await visible(`→ ${source}`);
+				screen.key("\r");
+				await visible(`修复 @${source}`);
+				expect(model.requests).toHaveLength(0);
+				screen.key(`\x1b[200~\n${prompt}\x1b[201~`);
+				screen.key("\r");
+				await visible("任务结束");
+				expect(model.requests[0]?.messages.at(-1)?.content).toBe(`修复 @${source}\n${prompt}`);
+				expect(JSON.stringify(model.requests[0])).not.toContain(brokenReturn);
+				expect(screen.text).toContain(`Read ${source} · 成功`);
+				expect(screen.text).toContain(`Write ${regressionTest} · 成功`);
+				expect(screen.text.match(/Edit src\/sum-prices\.mjs · 成功/g)).toHaveLength(2);
+				expect(screen.text).toContain(answer);
+				screen.key("\x0f");
+				await visible("# fail 0");
+				const text = screen.text.replace(/ *\n/g, "");
+				expect(text).toMatch(/失败 · 退出码 1.*not ok \d+ - sumPrices 保留原数组.*成功 · 退出码 0/);
+				expect(text).toContain("prices.shift()");
+				expect(screen.text.split("\n").map((line) => line.trimEnd().replace(/^\+\s+/, "+"))).toContain(
+					`+${fixedReturn}`,
+				);
+			} finally {
+				if (screen.active) screen.send("\x03\x04");
+				await result;
+			}
+			expect(screen.active).toBe(false);
+			expect(screen.cursorVisible).toBe(true);
+		}
+		const exitCode = await result;
 		print(`[FishCode] 退出码 ${exitCode}\n`);
 		expect(exitCode).toBe(0);
 		expect(model.requests).toHaveLength(stepsIncludingAnswer.length);
@@ -205,4 +250,4 @@ it("固定模型回复驱动真实 CLI 完成定位、写测试、修改、失�
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
-}, 45_000);
+}

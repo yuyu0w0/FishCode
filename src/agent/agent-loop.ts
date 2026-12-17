@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { MODEL_DEFAULTS, RUN_DEFAULTS } from "../config/defaults.ts";
 import type { Compactor } from "../context/compactor.ts";
 import { groupMessageBlocks } from "../context/message-blocks.ts";
+import { estimateMessageTokens } from "../context/token-estimator.ts";
 import { type ModelClient, type ModelRequest, ModelRequestError, type ModelResponse } from "../model/types.ts";
 import {
 	type ContextCheckpoint,
@@ -34,6 +35,7 @@ export interface AgentLoopDependencies {
 	readonly events: EventSink;
 	readonly onEventObserverError?: (failure: EventObserverFailure) => void | Promise<void>;
 	readonly waitForEvents?: boolean;
+	readonly publishContextUpdates?: boolean;
 	readonly maxToolConcurrency?: number;
 	readonly clock: Clock;
 	readonly limits?: RunLimits;
@@ -234,6 +236,7 @@ export class AgentLoop {
 			events,
 			onEventObserverError,
 			waitForEvents,
+			publishContextUpdates,
 			maxToolConcurrency,
 			clock,
 			systemPrompt,
@@ -280,9 +283,18 @@ export class AgentLoop {
 			usageIncomplete ||= incomplete;
 		}
 
-		async function append(body: EventBody<SessionEntry> | EventBody<SessionEntry>[]): Promise<void> {
+		function publishContextUpdate(tokenDelta: number) {
+			const totals = modelAttemptCount ? { usage, usageIncomplete } : null;
+			publish({ type: "context_update", payload: { tokenDelta, totals } });
+		}
+
+		async function append(
+			body: EventBody<SessionEntry> | EventBody<SessionEntry>[],
+			releasedTokens = 0,
+		): Promise<void> {
+			const records = Array.isArray(body) ? body : [body];
 			try {
-				const entries = (Array.isArray(body) ? body : [body]).map(
+				const entries = records.map(
 					(entry): SessionEntry => ({
 						...entry,
 						schemaVersion: 1,
@@ -297,6 +309,13 @@ export class AgentLoop {
 				else if (first) await history.appendBatch(entries);
 			} catch (cause) {
 				throw operationFailure("persistence_error", cause);
+			}
+			if (publishContextUpdates && records[0]?.type === "message_committed") {
+				let tokenDelta = -releasedTokens;
+				for (const entry of records) {
+					if (entry.type === "message_committed") tokenDelta += estimateMessageTokens(entry.payload.message);
+				}
+				publishContextUpdate(tokenDelta);
 			}
 		}
 
@@ -414,6 +433,7 @@ export class AgentLoop {
 					type: "compaction_end",
 					payload: { checkpointId, estimatedInputTokensBefore, estimatedInputTokensAfter, usage: summaryUsage, error },
 				});
+				if (publishContextUpdates) publishContextUpdate(0);
 			}
 		}
 
@@ -445,7 +465,11 @@ export class AgentLoop {
 			}
 			await append({
 				type: "run_start",
-				payload: { limits, ...(continuation ? { continuedFromRunId: continuation.fromRunId } : {}) },
+				payload: {
+					limits,
+					pathReferences: true,
+					...(continuation ? { continuedFromRunId: continuation.fromRunId } : {}),
+				},
 			});
 			runStarted = true;
 			publish({ type: "run_start", payload: { limits } });
@@ -512,8 +536,10 @@ export class AgentLoop {
 				if (control.checkpoint()) break;
 
 				const turnIndex = control.state.turnCount + 1;
+				const requestId = randomUUID();
 				publish({ type: "turn_start", payload: { turnIndex } });
 				let finalCandidate: string | null = null;
+				let committed: ModelResponse["message"] | undefined;
 				try {
 					if (control.checkpoint()) break;
 					modelFinishReason = null;
@@ -521,7 +547,7 @@ export class AgentLoop {
 					modelAttemptCount++;
 					const mainRequest: ModelRequest = {
 						...request,
-						requestId: randomUUID(),
+						requestId,
 						purpose: "agent",
 						messages: prepared.messages,
 					};
@@ -548,7 +574,11 @@ export class AgentLoop {
 
 					const { message, usage: requestUsage } = response;
 					const hasUsage = Object.values(requestUsage).some((tokens) => tokens !== null);
-					await append({ type: "message_committed", payload: { message, ...(hasUsage ? { requestUsage } : {}) } });
+					await append(
+						{ type: "message_committed", payload: { message, ...(hasUsage ? { requestUsage } : {}) } },
+						modelFinishReason === "stop" ? prepared.coveredPendingTokens : 0,
+					);
+					committed = message;
 					context.observe(sessionId, prepared.checkpoint?.checkpointId ?? null, mainRequest, response);
 					if (modelFinishReason === "stop") {
 						finalCandidate = message.messageId;
@@ -597,7 +627,16 @@ export class AgentLoop {
 				} catch (cause) {
 					recordStop(cause);
 				} finally {
-					publish({ type: "turn_end", payload: { turnIndex, finishReason: modelFinishReason } });
+					publish({
+						type: "turn_end",
+						payload: {
+							turnIndex,
+							requestId,
+							finishReason: modelFinishReason,
+							...(committed?.content ? { content: committed.content } : {}),
+							...(committed?.reasoningContent ? { reasoningContent: committed.reasoningContent } : {}),
+						},
+					});
 				}
 
 				if (control.checkpoint()) break;

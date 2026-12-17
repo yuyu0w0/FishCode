@@ -7,14 +7,36 @@ import type { ToolResult } from "./tools.ts";
 export type RequestPurpose = "agent" | "summary";
 export type ModelDeltaChannel = "content" | "reasoningContent" | "argumentsJson";
 
+export interface ToolStart {
+	readonly toolCallId: string;
+	readonly toolName: string;
+	readonly path?: string;
+	readonly offset?: number;
+	readonly limit?: number;
+	readonly command?: string;
+}
+
 interface EventPayloads {
 	session_recovery: SessionRecovery;
 	run_start: { readonly limits: RunLimits };
 	run_end: { readonly result: RunResult };
+	/** 只计入已提交消息的本地估算增量。用量为当前运行累计值。 */
+	context_update: {
+		readonly tokenDelta: number;
+		readonly totals: Pick<RunResult, "usage" | "usageIncomplete"> | null;
+	};
 	turn_start: { readonly turnIndex: number };
-	turn_end: { readonly turnIndex: number; readonly finishReason: ModelFinishReason | null };
+	turn_end: {
+		readonly turnIndex: number;
+		readonly requestId?: string;
+		readonly finishReason: ModelFinishReason | null;
+		/** 已提交的回答，供界面补齐缺失的增量。 */
+		readonly content?: string;
+		readonly reasoningContent?: string;
+	};
 	model_delta: {
 		readonly requestId: string;
+		readonly purpose?: RequestPurpose;
 		readonly attemptId: string;
 		readonly channel: ModelDeltaChannel;
 		readonly text: string;
@@ -33,7 +55,7 @@ interface EventPayloads {
 		readonly finishReason: ModelFinishReason | null;
 		readonly usage: TokenUsage;
 	};
-	tool_start: { readonly toolCallId: string; readonly toolName: string };
+	tool_start: ToolStart;
 	tool_update: { readonly toolCallId: string; readonly content: string };
 	tool_end: { readonly result: ToolResult };
 	steer_queued: { readonly steer: SteerMessage };

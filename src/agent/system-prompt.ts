@@ -102,6 +102,11 @@ function buildEnvironment(input: SystemPromptInput): string {
 function buildTools(tools: readonly PromptToolName[]): string {
 	const entries = tools.map((name) => `- ${name}：${TOOL_SUMMARIES[name]}`).join("\n");
 	const rules = tools.flatMap((name) => TOOL_RULES[name]);
+	if (tools.some((name) => name !== "bash")) {
+		rules.push(
+			'@名称 和 @"带 空格的名称" 引用工作区路径，消息只提供位置，按需读取文件。文件工具的 path 可直接使用引用。真实名称以 @ 开头时写 ./@名称，引用写 @./@名称。Bash 参数不解析引用。',
+		);
+	}
 	const serial = tools.filter((name) => name !== "read");
 	if (serial.length > 0) rules.push(`${serial.join("、")} 会被依次串行执行，不要依赖它们并行。`);
 	rules.push("工具结果为 unknown 或副作用不明时，先核实文件的实际状态，再决定是否重做，不要盲目重复写入。");

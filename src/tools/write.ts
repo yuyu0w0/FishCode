@@ -5,6 +5,7 @@ import { createFileAccess, type FileAccess, FileReplaceError } from "../platform
 import { type FileQueue, fileQueue } from "../platform/file-queue.ts";
 import { type Workspace, WorkspacePathError } from "../platform/workspace.ts";
 import type { SideEffectStatus, ToolDefinition, ToolExecutionOutput } from "../shared/tools.ts";
+import { fileToolPath } from "./path-reference.ts";
 
 const parametersSchema = Type.Object(
 	{
@@ -40,7 +41,8 @@ export function createWriteTool(
 		description: "创建 UTF-8 文件并按需创建父目录。默认保留已有文件。仅在 overwrite=true 时允许整文件覆盖。",
 		parametersSchema,
 		executionMode: "sequential",
-		async execute({ path, content, overwrite = false }, { signal }): Promise<ToolExecutionOutput> {
+		async execute({ path: input, content, overwrite = false }, { signal }): Promise<ToolExecutionOutput> {
+			const path = fileToolPath(input);
 			let stage: "resolve" | "queue" | "parents" | "open" | "write" | "close" | "replace" = "resolve";
 			let operation: "create" | "overwrite" | null = null;
 			let parentsCreated: boolean | null = false;
@@ -106,7 +108,14 @@ export function createWriteTool(
 							status: "success",
 							sideEffectStatus,
 							content: `已${fileCreated ? "创建" : "覆盖"} ${path}（${bytesWritten} 字节）`,
-							details: { path, operation, parentsCreated, fileCreated, bytesWritten },
+							details: {
+								path,
+								operation,
+								parentsCreated,
+								fileCreated,
+								bytesWritten,
+								linesWritten: (content.match(/\n/g)?.length ?? 0) + Number(!!content && !content.endsWith("\n")),
+							},
 							error: null,
 						};
 					},

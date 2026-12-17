@@ -32,12 +32,17 @@ export class SessionManager implements HistoryStore {
 	}
 
 	async readSnapshot(sessionId: string): Promise<HistorySnapshot> {
-		return buildSnapshot(sessionId, await this.store.readEntries(sessionId));
+		return (await this.readSession(sessionId)).snapshot;
+	}
+
+	/** 只限制界面回显，预算和下次运行仍使用完整快照。 */
+	async readSession(sessionId: string) {
+		const entries = await this.store.readEntries(sessionId);
+		return { snapshot: buildSnapshot(sessionId, entries), entries };
 	}
 
 	async readContextStatus(sessionId: string): Promise<{ usage: TokenUsage | null; snapshot: HistorySnapshot }> {
-		const entries = await this.store.readEntries(sessionId);
-		const snapshot = buildSnapshot(sessionId, entries);
+		const { entries, snapshot } = await this.readSession(sessionId);
 		for (let index = entries.length - 1; index >= 0; index--) {
 			const entry = entries[index];
 			if (entry?.type !== "message_committed" || entry.payload.message.role !== "assistant") continue;

@@ -19,6 +19,8 @@ export interface HistorySnapshot {
 }
 
 export interface ContextResult {
+	/** 摘要已覆盖但仍待回答的用户原文，最终答复提交后不再占用输入预算。 */
+	readonly coveredPendingTokens?: number;
 	readonly historyVersion: number;
 	readonly messages: readonly Message[];
 	readonly checkpoint: ContextCheckpoint | null;

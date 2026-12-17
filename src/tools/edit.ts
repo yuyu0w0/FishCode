@@ -4,6 +4,7 @@ import { createFileAccess, type FileAccess, FileReplaceError, sameFileVersion } 
 import { type FileQueue, fileQueue } from "../platform/file-queue.ts";
 import { type Workspace, WorkspacePathError } from "../platform/workspace.ts";
 import type { ToolDefinition, ToolExecutionOutput } from "../shared/tools.ts";
+import { fileToolPath } from "./path-reference.ts";
 
 const parametersSchema = Type.Object(
 	{
@@ -104,7 +105,8 @@ export function createEditTool(
 			"替换一个 UTF-8 文件中的指定文本。每项 oldText 必须在同一份原文中恰好出现一次，并且各项互不重叠。全部验证成功后提交一次并返回差异。",
 		parametersSchema,
 		executionMode: "sequential",
-		async execute({ path, edits }, { signal }): Promise<ToolExecutionOutput> {
+		async execute({ path: input, edits }, { signal }): Promise<ToolExecutionOutput> {
+			const path = fileToolPath(input);
 			try {
 				const target = await workspace.resolveFile(path, "write");
 				if (!target.exists) throw new EditError("missing_file", "待编辑文件不存在");
